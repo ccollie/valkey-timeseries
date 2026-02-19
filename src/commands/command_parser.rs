@@ -127,7 +127,6 @@ command_arg_tokens! {
     Step => "STEP",
     HashTag => "HASHTAG",
     Time => "TIME",
-    Timeout => "TIMEOUT",
     Timestamp => "TIMESTAMP",
     Totals => "TOTALS",
     True => "TRUE",
