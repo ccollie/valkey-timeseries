@@ -17,6 +17,7 @@ use valkey_module::{AclPermissions, Context, ValkeyResult, ValkeyString};
 use crate::common::hash::BuildNoHashHasher;
 use crate::common::threads::{BoundedExecutor, Capacity};
 use crate::series::index::postings::Postings;
+use crate::common::logging::log_warning;
 use crate::series::{SeriesGuardMut, SeriesRef, TimeSeries, try_get_timeseries_mut};
 pub use batched_querier::*;
 pub use index_key::IndexKey;
@@ -28,6 +29,7 @@ pub use memory::{
 };
 pub use posting_stats::*;
 pub use postings::{KEY_HEADER_BYTES, KeyType, PostingsBitmap, key_allocation_bytes};
+pub use postings::{Postings, PostingsBitmap};
 pub use querier::*;
 pub(crate) use roaring_alloc::{init_croaring_allocator, roaring_heap_bytes};
 pub use timeseries_index::*;

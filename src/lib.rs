@@ -26,6 +26,7 @@ pub mod iterators;
 pub mod join;
 mod labels;
 mod parser;
+pub mod promql;
 pub mod series;
 
 pub use labels::{Label, MetricName};
@@ -186,6 +187,11 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
             ctx.log_warning(&msg);
             return Status::Err;
         };
+        if let Err(e) = register_promql() {
+            let msg = format!("Failed to register promql: {e}");
+            ctx.log_warning(&msg);
+            return Status::Err;
+        }
     }
 
     MAIN_THREAD_ID.get_or_init(|| std::thread::current().id());
