@@ -53,16 +53,16 @@ mod ts_get;
 mod ts_incr_decr_by;
 mod ts_info;
 mod ts_join;
-mod ts_label_search_fanout_command;
 mod ts_labelnames;
+mod ts_labelnames_fanout_command;
 mod ts_labelstats;
 mod ts_labelstats_fanout_command;
 mod ts_labelstats_totals_fanout_command;
 mod ts_labelvalues;
+mod ts_labelvalues_fanout_command;
 mod ts_madd;
 mod ts_mdel;
 mod ts_mdel_fanout_command;
-mod ts_metricnames;
 mod ts_mget;
 mod ts_mget_fanout_command;
 mod ts_mrange;
@@ -91,6 +91,36 @@ pub use debug::ts_debug_cmd;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
 pub use ts_restore::*;
+use valkey_module::ValkeyResult;
+
+use crate::fanout::register_fanout_operation;
+use debug::{IndexMemoryFanoutCommand, MetricsFanoutCommand, StringPoolStatsFanoutCommand};
+use ts_card_fanout_command::CardFanoutCommand;
+use ts_label_search_fanout_command::LabelSearchFanoutCommand;
+use ts_labelnames_fanout_command::LabelNamesFanoutCommand;
+use ts_labelstats_fanout_command::LabelStatsFanoutCommand;
+use ts_labelvalues_fanout_command::LabelValuesFanoutCommand;
+use ts_mdel_fanout_command::MDelFanoutCommand;
+use ts_mget_fanout_command::MGetFanoutCommand;
+use ts_mrange_fanout_command::MRangeFanoutCommand;
+use ts_queryindex_fanout_command::QueryIndexFanoutCommand;
+use ts_querylabels_fanout_command::QueryLabelsFanoutCommand;
+
+pub(crate) fn register_fanout_operations() -> ValkeyResult<()> {
+    register_fanout_operation::<LabelStatsFanoutCommand>()?;
+    register_fanout_operation::<CardFanoutCommand>()?;
+    register_fanout_operation::<LabelNamesFanoutCommand>()?;
+    register_fanout_operation::<LabelValuesFanoutCommand>()?;
+    register_fanout_operation::<MDelFanoutCommand>()?;
+    register_fanout_operation::<MGetFanoutCommand>()?;
+    register_fanout_operation::<MRangeFanoutCommand>()?;
+    register_fanout_operation::<QueryIndexFanoutCommand>()?;
+    register_fanout_operation::<QueryLabelsFanoutCommand>()?;
+    register_fanout_operation::<StringPoolStatsFanoutCommand>()?;
+    register_fanout_operation::<IndexMemoryFanoutCommand>()?;
+    register_fanout_operation::<MetricsFanoutCommand>()?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
