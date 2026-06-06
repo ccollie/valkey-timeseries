@@ -16,7 +16,7 @@ anofox-forecast = { version = "0.7.6", features = ["forecastability", "parallel"
 blart = "0.6"
 bon = { version = "3.10.3", optional = true }
 croaring = "2.9.0"
-chrono = "0.4.44"
+chrono = "0.4.45"
 # `TS.LABELSTATS TOTALS`: shards send a CPC sketch of their label-value pairs (`series::index`).
 datasketches = { version = "0.7.1", default-features = false, features = ["cpc"] }
 enum_dispatch = "0.3.13"
