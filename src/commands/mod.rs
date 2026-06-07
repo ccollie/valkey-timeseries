@@ -74,6 +74,7 @@ mod ts_mrange;
 mod ts_mrange_fanout_command;
 mod ts_nrange;
 mod ts_outliers;
+mod ts_periods;
 mod ts_queryindex;
 mod ts_queryindex_fanout_command;
 mod ts_querylabels;
@@ -98,6 +99,7 @@ pub use ts_decompose::*;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
 pub use ts_restore::*;
+pub use ts_periods::*;
 
 #[cfg(test)]
 mod tests {
