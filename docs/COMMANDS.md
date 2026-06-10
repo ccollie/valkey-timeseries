@@ -30,6 +30,7 @@ scan until the next source write.
 - [`TS.ADD`](commands/ts.add.md)
 - [`TS.AUTOCORRELATION`](commands/ts.autocorrelation.md)
 - [`TS.AUTOFORECAST`](commands/ts.autoforcast.md)
+- [`TS.AUTOTREND`](commands/ts.autotrend.md)
 - [`TS.ADDBULK`](commands/ts.addbulk.md)
 - [`TS.ALTER`](commands/ts.alter.md)
 - [`TS.CARD`](commands/ts.card.md)
