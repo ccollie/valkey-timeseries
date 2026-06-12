@@ -84,6 +84,7 @@ mod ts_range;
 mod ts_read;
 mod ts_restore;
 mod ts_string_pool_stats_fanout_command;
+mod ts_stationarity;
 mod ts_trend;
 mod utils;
 
@@ -105,6 +106,7 @@ pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
 pub use ts_restore::*;
 pub use ts_periods::*;
+pub use ts_stationarity::*;
 pub use ts_trend::*;
 use valkey_module::ValkeyResult;
 
