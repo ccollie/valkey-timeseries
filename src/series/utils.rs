@@ -164,9 +164,9 @@ pub fn create_series(
 ) -> ValkeyResult<TimeSeries> {
     // Ensure that the key belongs to the current node in cluster mode, to prevent creating a series on the wrong shard.
     //  In non-cluster mode, this is a no-op.
-    if !key_belongs_to_local_node(ctx, key.as_slice()) {
-        return Err(ValkeyError::Str(error_consts::WRONG_SLOT));
-    }
+    // if !key_belongs_to_local_node(ctx, key.as_slice()) {
+    //     return Err(ValkeyError::Str(error_consts::WRONG_SLOT));
+    // }
 
     let mut ts = TimeSeries::with_options(options)?;
     if ts.id == 0 {
