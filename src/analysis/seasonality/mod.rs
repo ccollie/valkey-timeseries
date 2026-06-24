@@ -1,8 +1,5 @@
-pub mod mstl;
-mod periodogram;
-pub mod stl;
 #[cfg(test)]
-pub mod test_data;
+mod test_data;
 
 use crate::analysis::math::is_constant;
 use crate::analysis::seasonality::mstl::Mstl;
