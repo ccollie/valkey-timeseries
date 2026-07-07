@@ -771,7 +771,7 @@ fn abandon_inflight_request_with_host(host: &impl RpcHost, id: u64) {
     }
 }
 
-fn validate_cluster_exec(ctx: &Context) -> ValkeyResult<()> {
+pub(super) fn validate_cluster_exec(ctx: &Context) -> ValkeyResult<()> {
     if !is_clustered(ctx) {
         return Err(ValkeyError::Str("Cluster mode is not enabled"));
     }
