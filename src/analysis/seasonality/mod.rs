@@ -71,6 +71,7 @@ fn decompose(ts: &[f64], periods: Vec<usize>) -> TimeSeriesAnalysisResult<Vec<f6
     } else {
         Mstl::new(periods)
             .robust()
+            .with_iterations(5)
             .decompose(ts)
             .map(|res| res.remainder)
             .ok_or_else(|| {
