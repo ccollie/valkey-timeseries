@@ -109,6 +109,7 @@ pub use ts_decompose::*;
 pub use ts_features::*;
 pub use ts_fillgaps_cmd::*;
 pub use ts_fillgaps::*;
+pub(crate) use ts_forecast::*;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
 pub use ts_restore::*;
