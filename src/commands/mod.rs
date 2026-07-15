@@ -92,6 +92,7 @@ mod ts_stationarity;
 mod ts_stats;
 mod ts_string_pool_stats_fanout_command;
 mod ts_trend;
+mod ts_xcorr;
 mod utils;
 
 // Command handlers are registered through the `#[valkey_module_macros::command]` attribute on
@@ -120,6 +121,7 @@ pub use ts_sanitize::*;
 pub use ts_stationarity::*;
 pub use ts_stats::*;
 pub use ts_trend::*;
+pub use ts_xcorr::*;
 use valkey_module::ValkeyResult;
 
 use crate::fanout::register_fanout_operation;
