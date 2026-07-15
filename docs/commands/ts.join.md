@@ -261,4 +261,4 @@ present:
 
 ## See also
 
-`TS.RANGE`
+`TS.RANGE` | `TS.XCORR`
