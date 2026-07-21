@@ -65,6 +65,13 @@ class TestTimeSeriesCommand(ValkeyTimeSeriesTestCaseBase):
         assert info and info[0] is not None, f"Command {command} is not registered"
         return info[0]
 
+    def getkeys(self, command, *args):
+        # As with command_info, the single-string form avoids the client's COMMAND
+        # response callback, which would otherwise try to reshape the key list.
+        argv = " ".join(str(a) for a in args)
+        keys = self.client.execute_command(f"COMMAND GETKEYS {command} {argv}")
+        return [k.decode() if isinstance(k, bytes) else k for k in keys]
+
     def test_command_arity(self):
         for command, expected in self.COMMAND_INFO.items():
             info = self.command_info(command)
@@ -130,3 +137,25 @@ class TestTimeSeriesCommand(ValkeyTimeSeriesTestCaseBase):
         assert "access" in {f.lower() for f in flags}, (
             f"TS.READ key spec should declare ACCESS (module convention), got {flags}"
         )
+
+    def test_getkeys_reports_store_destination(self):
+        """The STORE destination must be discoverable via COMMAND GETKEYS.
+
+        The keyword-based key spec is what lets the server route and ACL-check the
+        destination series; without it only the source key would be reported.
+        """
+        for command, prefix in self.STORE_COMMANDS.items():
+            keys = self.getkeys(command, *prefix, "STORE", "dest")
+            assert keys == ["src", "dest"], (
+                f"GETKEYS mismatch for '{command}' with STORE: expected "
+                f"['src', 'dest'], got {keys}"
+            )
+
+    def test_getkeys_without_store(self):
+        """Without a STORE clause only the source key is reported."""
+        for command, prefix in self.STORE_COMMANDS.items():
+            keys = self.getkeys(command, *prefix)
+            assert keys == ["src"], (
+                f"GETKEYS mismatch for '{command}' without STORE: expected "
+                f"['src'], got {keys}"
+            )
