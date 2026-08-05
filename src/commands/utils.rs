@@ -25,7 +25,7 @@ pub(super) fn reply_with_fanout_labels(ctx: &Context, v: &[FanoutLabel]) {
         reply_with_fanout_label(ctx, label);
 pub fn reply_with_fanout_sample(ctx: &Context, sample: &Option<FanoutSample>) {
         reply_with_sample_ex(ctx, s.timestamp, s.value);
-        raw::reply_with_null(ctx.ctx);
+        reply_with_array(ctx, 0);
 /// Reply-shape details for TS.MRANGE / TS.MREVRANGE that live in the request
 /// options rather than in the per-series results: the per-series aggregator
 /// names and the GROUPBY label/REDUCE name. RESP3 replies report these in
