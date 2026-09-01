@@ -1,4 +1,5 @@
 use crate::commands::command_parser::parse_nrange_options;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::reply_with_pivot_rows;
 use crate::series::nrange::process_nrange_query;
 use valkey_module::{Context, NextArg, ValkeyResult, ValkeyString, ValkeyValue};
@@ -31,6 +32,12 @@ use valkey_module::{Context, NextArg, ValkeyResult, ValkeyString, ValkeyValue};
     }]
 })]
 pub fn ts_nrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.nrange", || ts_nrange_cmd_inner(ctx, args))
+}
+
+fn ts_nrange_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     nrange_internal(ctx, args, false)
 }
 
@@ -58,6 +65,12 @@ pub fn ts_nrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }]
 })]
 pub fn ts_nrevrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.nrevrange", || ts_nrevrange_cmd_inner(ctx, args))
+}
+
+fn ts_nrevrange_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     nrange_internal(ctx, args, true)
 }
 

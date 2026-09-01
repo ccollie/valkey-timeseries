@@ -1,6 +1,7 @@
 use crate::commands::parse_mrange_options;
 use crate::commands::ts_mrange_fanout_command::MRangeFanoutCommand;
 use crate::commands::utils::{MRangeReplyShape, reply_with_mrange_series_results};
+use crate::common::panic_barrier::guard;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::mrange::process_mrange_query;
@@ -26,6 +27,12 @@ use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString};
     key_spec: []
 })]
 pub fn ts_mrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.mrange", || ts_mrange_cmd_inner(ctx, args))
+}
+
+fn ts_mrange_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     mrange_internal(ctx, args, false)
 }
 
@@ -39,6 +46,12 @@ pub fn ts_mrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     key_spec: []
 })]
 pub fn ts_mrevrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.mrevrange", || ts_mrevrange_cmd_inner(ctx, args))
+}
+
+fn ts_mrevrange_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     mrange_internal(ctx, args, true)
 }
 

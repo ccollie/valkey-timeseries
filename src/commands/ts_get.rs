@@ -1,3 +1,4 @@
+use crate::common::panic_barrier::guard;
 use crate::series::{get_latest_compaction_sample, with_timeseries};
 use valkey_module::ValkeyError::WrongArity;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
@@ -17,6 +18,12 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
     }]
 })]
 pub fn ts_get_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.get", || ts_get_cmd_inner(ctx, args))
+}
+
+fn ts_get_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 2 || args.len() > 3 {
         return Err(WrongArity);
     }

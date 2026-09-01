@@ -1,6 +1,7 @@
 use crate::commands::command_parser::{CommandArgToken, parse_command_arg_token};
 use crate::commands::parse_stats_command_args;
 use crate::commands::ts_labelstats_fanout_command::LabelStatsFanoutCommand;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{PostingStat, PostingsStats, get_timeseries_index};
@@ -21,6 +22,12 @@ const MAX_FIXED_ARGS: usize = 5;
     key_spec: []
 })]
 pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.labelstats", || ts_labelstats_cmd_inner(ctx, args))
+}
+
+fn ts_labelstats_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let fixed_args = args
         .iter()
         .position(|arg| parse_command_arg_token(arg) == Some(CommandArgToken::Filter))

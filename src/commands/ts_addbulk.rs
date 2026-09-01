@@ -1,5 +1,6 @@
 use crate::commands::ts_create::parse_series_options;
 use crate::common::Sample;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::{reply_with_array, reply_with_integer};
 use crate::series::{
     IngestedSamples, TimeSeries, bulk_insert_samples, create_and_store_series, get_timeseries_mut,
@@ -31,6 +32,12 @@ use valkey_module::{AclPermissions, Context, ValkeyResult, ValkeyString, ValkeyV
     }]
 })]
 pub fn ts_addbulk_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.addbulk", || ts_addbulk_cmd_inner(ctx, args))
+}
+
+fn ts_addbulk_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 3 {
         return Err(valkey_module::ValkeyError::WrongArity);
     }

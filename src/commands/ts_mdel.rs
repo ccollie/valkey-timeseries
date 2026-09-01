@@ -3,6 +3,7 @@ use crate::commands::command_parser::{
     parse_timestamp_range_value,
 };
 use crate::commands::ts_mdel_fanout_command::MDelFanoutCommand;
+use crate::common::panic_barrier::guard;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::labels::filters::SeriesSelector;
@@ -26,6 +27,12 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
     key_spec: []
 })]
 pub fn ts_mdel_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.mdel", || ts_mdel_cmd_inner(ctx, args))
+}
+
+fn ts_mdel_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1).peekable();
 
     // Check if we have a timestamp range or just FILTER

@@ -1,4 +1,5 @@
 use crate::commands::command_parser::parse_range_options;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::{reply_with_multi_samples, reply_with_samples};
 use crate::iterators::{TimeSeriesRangeIterator, TimeSeriesRangeRowIterator};
 use crate::series::get_timeseries;
@@ -26,6 +27,12 @@ use valkey_module::{
     }]
 })]
 pub fn ts_range_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.range", || ts_range_cmd_inner(ctx, args))
+}
+
+fn ts_range_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     range_internal(ctx, args, false)
 }
 
@@ -49,6 +56,12 @@ pub fn ts_range_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }]
 })]
 pub fn ts_revrange_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.revrange", || ts_revrange_cmd_inner(ctx, args))
+}
+
+fn ts_revrange_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     range_internal(ctx, args, true)
 }
 

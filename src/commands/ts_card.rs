@@ -1,5 +1,6 @@
 use super::ts_card_fanout_command::CardFanoutCommand;
 use crate::commands::command_parser::parse_metadata_command_args;
+use crate::common::panic_barrier::guard;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::count_matched_series;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
@@ -18,6 +19,12 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
     key_spec: []
 })]
 pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.card", || ts_card_cmd_inner(ctx, args))
+}
+
+fn ts_card_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1).peekable();
     let options = parse_metadata_command_args(&mut args, false)?;
 

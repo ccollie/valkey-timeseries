@@ -1,3 +1,4 @@
+use crate::common::panic_barrier::guard;
 use crate::error_consts;
 use crate::series::get_timeseries_mut;
 use valkey_module::{
@@ -26,6 +27,12 @@ use valkey_module::{
     }]
 })]
 pub fn ts_deleterule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.deleterule", || ts_deleterule_cmd_inner(ctx, args))
+}
+
+fn ts_deleterule_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Check for minimum number of arguments: command, sourceKey, destKey
     if args.len() != 3 {
         return Err(ValkeyError::WrongArity);

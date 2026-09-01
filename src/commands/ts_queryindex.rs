@@ -1,5 +1,6 @@
 use crate::commands::command_parser::parse_query_index_command_args;
 use crate::commands::ts_queryindex_fanout_command::QueryIndexFanoutCommand;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::{reply_with_array, reply_with_valkey_string};
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::series_keys_by_selectors;
@@ -16,6 +17,12 @@ use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
     key_spec: []
 })]
 pub fn ts_queryindex_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.queryindex", || ts_queryindex_cmd_inner(ctx, args))
+}
+
+fn ts_queryindex_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 2 {
         return Err(WrongArity);
     }

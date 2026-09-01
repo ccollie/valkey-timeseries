@@ -3,6 +3,7 @@ use crate::commands::CommandArgIterator;
 use crate::commands::command_parser::{
     parse_bucket_duration_str, parse_inline_condition, split_aggregator_condition,
 };
+use crate::common::panic_barrier::guard;
 use crate::error_consts;
 use crate::parser::timestamp::parse_timestamp;
 use crate::series::request_types::AggregatorConfig;
@@ -34,6 +35,12 @@ use valkey_module::{
     }]
 })]
 pub fn ts_createrule_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.createrule", || ts_createrule_cmd_inner(ctx, args))
+}
+
+fn ts_createrule_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // Check for minimum number of arguments: command, sourceKey, destKey, AGGREGATION, aggregator, bucketDuration
     if args.len() < 6 {
         return Err(ValkeyError::WrongArity);

@@ -1,5 +1,6 @@
 use crate::commands::command_parser::CommandArgToken;
 use crate::commands::ts_create::parse_series_options_onto;
+use crate::common::panic_barrier::guard;
 use crate::labels::MetricName;
 use crate::series::index::get_timeseries_index;
 use crate::series::{TimeSeries, TimeSeriesOptions, with_timeseries_mut};
@@ -30,6 +31,12 @@ use valkey_module::{
     }]
 })]
 pub fn ts_alter_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.alter", || ts_alter_cmd_inner(ctx, args))
+}
+
+fn ts_alter_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 2 {
         return Err(ValkeyError::WrongArity);
     }

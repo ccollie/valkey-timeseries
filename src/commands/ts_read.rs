@@ -8,6 +8,7 @@ use crate::commands::parse_duration_ms;
 use crate::common::binop::ComparisonOperator;
 use crate::common::block_on_keys::{BlockedKeyHandler, ReadyStatus, block_client_on_key};
 use crate::common::context::is_blocking_denied;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::{ReplyContext, reply_with_samples};
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
@@ -410,6 +411,12 @@ fn reply_error(ctx: &ReplyContext, err: &ValkeyError) {
     }]
 })]
 pub fn ts_read_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.read", || ts_read_cmd_inner(ctx, args))
+}
+
+fn ts_read_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 3 {
         return Err(ValkeyError::WrongArity);
     }

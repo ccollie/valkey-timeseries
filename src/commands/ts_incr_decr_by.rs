@@ -2,6 +2,7 @@ use crate::commands::CommandArgToken;
 use crate::commands::command_parser::{parse_timestamp, parse_value_arg};
 use crate::commands::ts_create::parse_series_options;
 use crate::common::block_on_keys::signal_timeseries_ready;
+use crate::common::panic_barrier::guard;
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::{SampleAddResult, TimeSeries, create_and_store_series, get_timeseries_mut};
@@ -23,6 +24,12 @@ use valkey_module::{
     }]
 })]
 pub fn ts_incrby_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.incrby", || ts_incrby_cmd_inner(ctx, args))
+}
+
+fn ts_incrby_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     incr_decr(ctx, args, true)
 }
 
@@ -40,6 +47,12 @@ pub fn ts_incrby_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     }]
 })]
 pub fn ts_decrby_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.decrby", || ts_decrby_cmd_inner(ctx, args))
+}
+
+fn ts_decrby_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     incr_decr(ctx, args, false)
 }
 

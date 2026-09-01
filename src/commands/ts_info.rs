@@ -1,3 +1,4 @@
+use crate::common::panic_barrier::guard;
 use crate::common::replies::is_resp3_client;
 use crate::common::rounding::RoundingStrategy;
 use crate::series::index::get_timeseries_index;
@@ -26,6 +27,12 @@ use valkey_module::{AclPermissions, Context, NextArg, ValkeyResult, ValkeyString
     }]
 })]
 pub fn ts_info_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.info", || ts_info_cmd_inner(ctx, args))
+}
+
+fn ts_info_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
 

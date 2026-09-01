@@ -3,6 +3,7 @@ use crate::commands::command_parser::{
     parse_decimal_digit_rounding, parse_duplicate_policy, parse_ignore_options, parse_metric_name,
     parse_retention, parse_significant_digit_rounding,
 };
+use crate::common::panic_barrier::guard;
 use crate::error_consts;
 use crate::labels::Label;
 use crate::series::chunks::ChunkEncoding;
@@ -34,6 +35,12 @@ use valkey_module::{Context, NextArg, VALKEY_OK, ValkeyError, ValkeyResult, Valk
     }]
 })]
 pub fn ts_create_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.create", || ts_create_cmd_inner(ctx, args))
+}
+
+fn ts_create_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let (parsed_key, options) = parse_create_options(args)?;
 
     let _ = create_and_store_series(ctx, &parsed_key, options, true, false)?;

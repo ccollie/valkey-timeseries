@@ -9,6 +9,7 @@ pub mod hash;
 pub mod humanize;
 pub mod logging;
 pub mod module_options;
+pub mod panic_barrier;
 pub mod pool;
 pub mod rdb;
 pub mod replies;

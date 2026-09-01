@@ -3,6 +3,7 @@ use crate::commands::command_parser::CommandArgToken;
 use crate::commands::fanout_codec::MGetValue;
 use crate::commands::utils::reply_with_mget_values;
 use crate::commands::{parse_command_arg_token, parse_label_list, parse_series_selector_list};
+use crate::common::panic_barrier::guard;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::labels::Label;
@@ -25,6 +26,12 @@ use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString};
     key_spec: []
 })]
 pub fn ts_mget_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.mget", || ts_mget_cmd_inner(ctx, args))
+}
+
+fn ts_mget_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 2 {
         return Err(ValkeyError::WrongArity);
     }

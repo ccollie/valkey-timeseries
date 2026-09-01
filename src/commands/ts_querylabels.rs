@@ -1,5 +1,6 @@
 use crate::commands::command_parser::parse_query_labels_command_args;
 use crate::commands::ts_querylabels_fanout_command::QueryLabelsFanoutCommand;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::reply_with_string_set;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::query_labels_distinct;
@@ -26,6 +27,12 @@ use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
     key_spec: []
 })]
 pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.querylabels", || ts_querylabels_cmd_inner(ctx, args))
+}
+
+fn ts_querylabels_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 2 {
         return Err(WrongArity);
     }

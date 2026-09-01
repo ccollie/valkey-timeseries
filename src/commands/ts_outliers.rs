@@ -10,6 +10,7 @@ use crate::commands::{
 };
 use crate::common::Sample;
 use crate::common::hash::{IntMap, IntSet};
+use crate::common::panic_barrier::guard;
 use crate::common::replies::{
     ReplyContext, ThreadSafeReplyContext, block_client, reply_with_sample,
 };
@@ -61,6 +62,12 @@ enum ZScoreType {
     }]
 })]
 pub fn ts_outliers_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.outliers", || ts_outliers_cmd_inner(ctx, args))
+}
+
+fn ts_outliers_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() < 6 {
         return Err(ValkeyError::WrongArity);
     }

@@ -10,6 +10,7 @@ extern crate valkey_module_macros;
 
 use crate::commands::register_fanout_operations;
 use crate::common::module_options::{HANDLE_IO_ERRORS, declare_module_options};
+use crate::common::panic_barrier::install_panic_hook;
 use crate::common::threads::init_thread_pool;
 use crate::config::register_config;
 use crate::fanout::{init_fanout, is_clustered};
@@ -182,6 +183,9 @@ fn assign_command_acl_categories(_ctx: &Context) {}
 
 fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
     init_croaring_allocator();
+
+    // Records panic location for the command-handler barrier (`common::panic_barrier`).
+    install_panic_hook();
 
     // Declare this first: until the server knows the module handles IO errors, any short
     // read while loading a TSDB-TYPE payload panics the server from inside `rdb_load`

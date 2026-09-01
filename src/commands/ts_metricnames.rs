@@ -1,5 +1,6 @@
 use crate::commands::fanout_codec::LabelSearchType;
 use crate::commands::label_search_utils::run_label_search;
+use crate::common::panic_barrier::guard;
 use valkey_module::{Context, ValkeyResult, ValkeyString};
 
 /// TS.METRICNAMES
@@ -22,5 +23,11 @@ use valkey_module::{Context, ValkeyResult, ValkeyString};
     key_spec: []
 })]
 pub fn ts_metricnames_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.metricnames", || ts_metricnames_cmd_inner(ctx, args))
+}
+
+fn ts_metricnames_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     run_label_search(ctx, args, LabelSearchType::MetricName)
 }

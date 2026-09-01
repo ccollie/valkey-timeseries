@@ -1,5 +1,6 @@
 use crate::commands::command_parser::{parse_timestamp, parse_value_arg};
 use crate::common::block_on_keys::signal_timeseries_ready;
+use crate::common::panic_barrier::guard;
 use crate::common::time::current_time_millis;
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
@@ -54,6 +55,12 @@ struct SeriesSamples<'a> {
     }]
 })]
 pub fn ts_madd_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts.madd", || ts_madd_cmd_inner(ctx, args))
+}
+
+fn ts_madd_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let arg_count = args.len() - 1;
 
     if arg_count < 3 || !arg_count.is_multiple_of(3) {

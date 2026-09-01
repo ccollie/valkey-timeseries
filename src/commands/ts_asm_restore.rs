@@ -17,6 +17,7 @@
 //! format (i.e. without the RDB preamble), so this path is also exercised on plain AOF load.
 
 use crate::common::context::get_current_db;
+use crate::common::panic_barrier::guard;
 use crate::series::TimeSeries;
 use crate::series::index::index_series_by_key;
 use crate::series::index::server_events::{add_delayed_indexing_key, is_in_asm_slot_import};
@@ -26,6 +27,12 @@ use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValu
 
 /// `TS._RESTORE key <serialized-payload>`
 pub fn ts_asm_restore_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts._restore", || ts_asm_restore_cmd_inner(ctx, args))
+}
+
+fn ts_asm_restore_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() != 3 {
         return Err(ValkeyError::WrongArity);
     }

@@ -1,6 +1,7 @@
 use super::ts_debug_configs::list_configs_cmd;
 use crate::commands::CommandArgIterator;
 use crate::commands::command_parser::parse_query_index_command_args;
+use crate::common::panic_barrier::guard;
 use crate::common::replies::*;
 use crate::common::string_interner::{BucketStats, InternedString, TopKEntry};
 use crate::config::is_debug_mode_enabled;
@@ -165,6 +166,12 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
 /// checked before the subcommand is parsed, so a disabled server reports that it is disabled
 /// rather than complaining about the arguments.
 pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult<()> {
+    // FFI panic barrier: a panic here would unwind into the C dispatcher and
+    // abort the server. See `common::panic_barrier`.
+    guard("ts._debug", || ts_debug_cmd_inner(ctx, args))
+}
+
+fn ts_debug_cmd_inner(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult<()> {
     if !is_debug_mode_enabled() {
         return Err(ValkeyError::Str(error_consts::DEBUG_MODE_DISABLED));
     }
