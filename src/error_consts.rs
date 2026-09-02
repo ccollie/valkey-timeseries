@@ -223,3 +223,19 @@ pub const MISSING_HASHTAG: &str = "TSDB: missing HASHTAG argument";
 pub const LOCAL_WITH_HASHTAG: &str = "TSDB: LOCAL and HASHTAG are mutually exclusive";
 pub const HASHTAG_REPEATED: &str = "TSDB: HASHTAG specified more than once";
 pub const LOCAL_REPEATED: &str = "TSDB: LOCAL specified more than once";
+
+// Query resource limits (see docs/topics/filter-dos-remediation-plan.md). The four budget
+// breaches below are reported with the observed and configured values interpolated, so they
+// live as format prefixes rather than whole messages; `QueryBudget` owns the formatting.
+// The two parse-time caps have nothing to interpolate and are plain constants.
+pub const TOO_MANY_FILTERS: &str =
+    "TSDB: too many filters in the query (limit: ts-max-filters-per-command)";
+pub const REGEX_PATTERN_TOO_LONG: &str =
+    "TSDB: regex pattern is too long (limit: ts-max-regex-length)";
+/// A selector reaching the planner with nothing to intersect would seed from the whole
+/// keyspace. `validate_selector_list` rejects this at parse time for every command; this is
+/// the planner's own backstop for a caller that builds a `SeriesSelector` directly.
+pub const UNBOUNDED_SELECTOR: &str =
+    "TSDB: selector would match the entire keyspace; add at least one positive matcher";
+pub const INVALID_QUERY_LIMIT_MODE: &str =
+    "TSDB: ts-query-limit-mode must be one of: warn, enforce";

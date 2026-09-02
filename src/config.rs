@@ -75,6 +75,59 @@ pub const OUTLIERS_MAX_SAMPLES_MIN: i64 = 1_000;
 pub const OUTLIERS_MAX_SAMPLES_MAX: i64 = i64::MAX;
 pub const OUTLIERS_MAX_SAMPLES_DEFAULT: i64 = 1_000_000;
 
+// Query resource limits. See `docs/topics/filter-dos-remediation-plan.md`; the threat these
+// bound is described in `docs/topics/filter-dos-audit.md`.
+//
+// Three of the four budgets default to `0` (off) and one — the scan budget — defaults to a
+// value high enough to be invisible to real queries. None of them *rejects* anything until
+// `ts-query-limit-mode` is switched from `warn` to `enforce`: until then a breach is counted
+// and logged so operators can size the limits from their own traffic before enforcement is
+// turned on. See [`QueryLimitMode`].
+
+/// `ts-max-matched-series`: how many series one filtered command may match. Checked against
+/// the posting bitmap's cardinality *before* any key is opened, so it bounds the work rather
+/// than only the reply.
+pub const MAX_MATCHED_SERIES_MIN: i64 = 0; // 0 = unlimited
+pub const MAX_MATCHED_SERIES_MAX: i64 = 10_000_000;
+pub const MAX_MATCHED_SERIES_DEFAULT: i64 = 0;
+
+/// `ts-max-query-samples`: total samples one command may materialize, across every matched
+/// series. This is deliberately *not* `COUNT`, which is per-series and therefore bounds
+/// nothing when a filter matches a hundred thousand series.
+pub const MAX_QUERY_SAMPLES_MIN: i64 = 0; // 0 = unlimited
+pub const MAX_QUERY_SAMPLES_MAX: i64 = 1 << 40;
+pub const MAX_QUERY_SAMPLES_DEFAULT: i64 = 0;
+
+/// `ts-query-scan-budget`: candidate label values one command may examine while planning.
+///
+/// This is the only limit that bounds a query whose *result* is small but whose *work* is
+/// enormous — `FILTER id=~".*zzz"` against a five-million-value label costs five million
+/// regex executions and returns nothing. A result-set cap cannot see that query coming, which
+/// is why the default here is on while the result caps default to off.
+pub const QUERY_SCAN_BUDGET_MIN: i64 = 0; // 0 = unlimited
+pub const QUERY_SCAN_BUDGET_MAX: i64 = 1 << 32;
+pub const QUERY_SCAN_BUDGET_DEFAULT: i64 = 5_000_000;
+
+/// `ts-query-timeout-ms`: wall-clock deadline for one filtered command. Bounds every stage,
+/// including work no counter instruments.
+pub const QUERY_TIMEOUT_MIN_MS: i64 = 0; // 0 = no deadline
+pub const QUERY_TIMEOUT_MAX_MS: i64 = 600_000; // 10 minutes
+pub const QUERY_TIMEOUT_DEFAULT_MS: u64 = 0;
+
+/// `ts-max-filters-per-command`: matchers summed across every selector in one command.
+/// Bounds the multiplier on every per-matcher cost.
+pub const MAX_FILTERS_PER_COMMAND_MIN: i64 = 1;
+pub const MAX_FILTERS_PER_COMMAND_MAX: i64 = 1024;
+pub const MAX_FILTERS_PER_COMMAND_DEFAULT: i64 = 32;
+
+/// `ts-max-regex-length`: longest raw regex accepted in a matcher, in bytes. Checked before
+/// compilation, ahead of the `regex` crate's own size and DFA limits.
+pub const MAX_REGEX_LENGTH_MIN: i64 = 64;
+pub const MAX_REGEX_LENGTH_MAX: i64 = 65536;
+pub const MAX_REGEX_LENGTH_DEFAULT: i64 = 1024;
+
+pub(crate) const QUERY_LIMIT_MODE_DEFAULT_STRING: &str = "warn";
+
 pub const CLUSTER_MAP_EXPIRATION_MS_DEFAULT: u64 = 750; // default: 0.75 seconds
 pub(crate) const CLUSTER_MAP_EXPIRATION_MIN_MS: i64 = 0; // min: 0 (no cache)
 pub(crate) const CLUSTER_MAP_EXPIRATION_MAX_MS: i64 = 3_600_000; // max: 1 hour
@@ -131,6 +184,57 @@ impl TryFrom<&str> for CompatibilityMode {
             Ok(CompatibilityMode::Strict)
         } else {
             Err(ValkeyError::Str(error_consts::INVALID_COMPATIBILITY_MODE))
+        }
+    }
+}
+
+/// What a query limit does when a command exceeds it (`ts-query-limit-mode`).
+///
+/// The two modes exist to make the limits deployable. A limit shipped enforcing on the day it
+/// is introduced breaks somebody's dashboard, and the limit gets blamed rather than the query;
+/// a limit shipped with no visibility at all gets sized by guesswork. `Warn` evaluates every
+/// budget and records every breach without failing the command, so an operator can read real
+/// numbers out of `INFO` and the slow-filter log, choose values, and only then switch to
+/// `Enforce`.
+///
+/// The parse-time caps (`ts-max-filters-per-command`, `ts-max-regex-length`) are *not* governed
+/// by this mode: they reject unconditionally. They run before any work is done, their limits are
+/// far outside the shape of a legitimate query, and there is no partial result to preserve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QueryLimitMode {
+    /// Count and log a breach; let the command run to completion. The default.
+    #[default]
+    Warn,
+    /// Fail the command with an error naming the limit, its configured value, and the
+    /// observed value.
+    Enforce,
+}
+
+impl QueryLimitMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QueryLimitMode::Warn => "warn",
+            QueryLimitMode::Enforce => "enforce",
+        }
+    }
+
+    /// True when a breach should fail the command rather than only being recorded.
+    #[inline]
+    pub fn is_enforcing(&self) -> bool {
+        matches!(self, QueryLimitMode::Enforce)
+    }
+}
+
+impl TryFrom<&str> for QueryLimitMode {
+    type Error = ValkeyError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        if value.eq_ignore_ascii_case("warn") {
+            Ok(QueryLimitMode::Warn)
+        } else if value.eq_ignore_ascii_case("enforce") {
+            Ok(QueryLimitMode::Enforce)
+        } else {
+            Err(ValkeyError::Str(error_consts::INVALID_QUERY_LIMIT_MODE))
         }
     }
 }
@@ -378,6 +482,87 @@ pub fn ignore_max_time_diff() -> u64 {
 /// `ts-fanout-command-timeout`, in milliseconds.
 pub static FANOUT_COMMAND_TIMEOUT: AtomicU64 = AtomicU64::new(DEFAULT_FANOUT_COMMAND_TIMEOUT_MS);
 
+/// `ts-max-matched-series`. `0` means unlimited.
+static MAX_MATCHED_SERIES: AtomicI64 = AtomicI64::new(MAX_MATCHED_SERIES_DEFAULT);
+
+/// `ts-max-query-samples`. `0` means unlimited.
+static MAX_QUERY_SAMPLES: AtomicI64 = AtomicI64::new(MAX_QUERY_SAMPLES_DEFAULT);
+
+/// `ts-query-scan-budget`. `0` means unlimited.
+static QUERY_SCAN_BUDGET: AtomicI64 = AtomicI64::new(QUERY_SCAN_BUDGET_DEFAULT);
+
+/// `ts-query-timeout-ms`. `0` means no deadline.
+static QUERY_TIMEOUT_MS: AtomicU64 = AtomicU64::new(QUERY_TIMEOUT_DEFAULT_MS);
+
+/// `ts-max-filters-per-command`. Never zero: the registered minimum is 1.
+static MAX_FILTERS_PER_COMMAND: AtomicI64 = AtomicI64::new(MAX_FILTERS_PER_COMMAND_DEFAULT);
+
+/// `ts-max-regex-length`, in bytes. Never zero: the registered minimum is 64.
+static MAX_REGEX_LENGTH: AtomicI64 = AtomicI64::new(MAX_REGEX_LENGTH_DEFAULT);
+
+/// Mirrors `ts-query-limit-mode` as a plain flag, for the same reason
+/// [`STRICT_RTS_COMPAT`] does: it is read once per filtered command and the enum has
+/// only two states.
+static QUERY_LIMITS_ENFORCED: AtomicBool = AtomicBool::new(false);
+
+/// `ts-max-matched-series`, as a count. `0` means unlimited.
+#[inline]
+pub fn max_matched_series() -> u64 {
+    MAX_MATCHED_SERIES.load(Ordering::Relaxed).max(0) as u64
+}
+
+/// `ts-max-query-samples`, as a count. `0` means unlimited.
+#[inline]
+pub fn max_query_samples() -> u64 {
+    MAX_QUERY_SAMPLES.load(Ordering::Relaxed).max(0) as u64
+}
+
+/// `ts-query-scan-budget`, as a count of candidate label values. `0` means unlimited.
+#[inline]
+pub fn query_scan_budget() -> u64 {
+    QUERY_SCAN_BUDGET.load(Ordering::Relaxed).max(0) as u64
+}
+
+/// `ts-query-timeout-ms`. `None` when no deadline is configured.
+#[inline]
+pub fn query_timeout() -> Option<Duration> {
+    match QUERY_TIMEOUT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
+}
+
+/// `ts-max-filters-per-command`, as a count. Always at least 1.
+#[inline]
+pub fn max_filters_per_command() -> usize {
+    MAX_FILTERS_PER_COMMAND.load(Ordering::Relaxed).max(1) as usize
+}
+
+/// `ts-max-regex-length`, in bytes. Always at least 64.
+#[inline]
+pub fn max_regex_length() -> usize {
+    MAX_REGEX_LENGTH.load(Ordering::Relaxed).max(1) as usize
+}
+
+/// True when a query-limit breach should fail the command rather than only be recorded.
+#[inline]
+pub fn are_query_limits_enforced() -> bool {
+    QUERY_LIMITS_ENFORCED.load(Ordering::Relaxed)
+}
+
+pub fn query_limit_mode() -> QueryLimitMode {
+    if are_query_limits_enforced() {
+        QueryLimitMode::Enforce
+    } else {
+        QueryLimitMode::Warn
+    }
+}
+
+static QUERY_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-query-timeout-ms"));
+static QUERY_LIMIT_MODE_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-query-limit-mode"));
+
 /// `ts-cluster-map-expiration-ms`. Read as raw milliseconds by the cluster-map backoff
 /// arithmetic in `fanout`, so it is not wrapped in a `Duration` accessor.
 pub static CLUSTER_MAP_EXPIRATION_MS: AtomicU64 = AtomicU64::new(CLUSTER_MAP_EXPIRATION_MS_DEFAULT);
@@ -599,6 +784,23 @@ fn update_fanout_command_timeout(val: &str) -> ValkeyResult<()> {
     Ok(())
 }
 
+fn update_query_timeout(val: &str) -> ValkeyResult<()> {
+    let duration = parse_duration_in_range(
+        "ts-query-timeout-ms",
+        val,
+        QUERY_TIMEOUT_MIN_MS,
+        QUERY_TIMEOUT_MAX_MS,
+    )?;
+    QUERY_TIMEOUT_MS.store(duration.max(0) as u64, Ordering::SeqCst);
+    Ok(())
+}
+
+fn update_query_limit_mode(val: &str) -> ValkeyResult<()> {
+    let mode = QueryLimitMode::try_from(val)?;
+    QUERY_LIMITS_ENFORCED.store(mode.is_enforcing(), Ordering::SeqCst);
+    Ok(())
+}
+
 fn update_cluster_map_expiration(val: &str) -> ValkeyResult<()> {
     let duration = parse_duration_in_range(
         "ts-cluster-map-expiration-ms",
@@ -791,6 +993,34 @@ fn read_cluster_map_expiration() -> ConfigValue {
 
 fn read_outliers_max_samples() -> ConfigValue {
     ConfigValue::Integer(OUTLIERS_MAX_SAMPLES.load(Ordering::Relaxed))
+}
+
+fn read_max_matched_series() -> ConfigValue {
+    ConfigValue::Integer(MAX_MATCHED_SERIES.load(Ordering::Relaxed))
+}
+
+fn read_max_query_samples() -> ConfigValue {
+    ConfigValue::Integer(MAX_QUERY_SAMPLES.load(Ordering::Relaxed))
+}
+
+fn read_query_scan_budget() -> ConfigValue {
+    ConfigValue::Integer(QUERY_SCAN_BUDGET.load(Ordering::Relaxed))
+}
+
+fn read_query_timeout() -> ConfigValue {
+    ConfigValue::DurationMs(QUERY_TIMEOUT_MS.load(Ordering::Relaxed) as i64)
+}
+
+fn read_max_filters_per_command() -> ConfigValue {
+    ConfigValue::Integer(MAX_FILTERS_PER_COMMAND.load(Ordering::Relaxed))
+}
+
+fn read_max_regex_length() -> ConfigValue {
+    ConfigValue::Integer(MAX_REGEX_LENGTH.load(Ordering::Relaxed))
+}
+
+fn read_query_limit_mode() -> ConfigValue {
+    ConfigValue::str(query_limit_mode().as_str())
 }
 
 fn read_index_persist() -> ConfigValue {
@@ -1050,6 +1280,109 @@ pub static CONFIGS: &[ConfigDesc] = &[
         },
     },
     ConfigDesc {
+        name: "ts-max-matched-series",
+        read: read_max_matched_series,
+        kind: ConfigType::Integer,
+        default: ConfigValue::Integer(MAX_MATCHED_SERIES_DEFAULT),
+        min: Some(ConfigValue::Integer(MAX_MATCHED_SERIES_MIN)),
+        max: Some(ConfigValue::Integer(MAX_MATCHED_SERIES_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Maximum number of series one filtered command may match, checked before \
+                      any key is opened (0 = unlimited)",
+        storage: ConfigStorage::I64 {
+            cell: || &MAX_MATCHED_SERIES,
+            validate: None,
+        },
+    },
+    ConfigDesc {
+        name: "ts-max-query-samples",
+        read: read_max_query_samples,
+        kind: ConfigType::Integer,
+        default: ConfigValue::Integer(MAX_QUERY_SAMPLES_DEFAULT),
+        min: Some(ConfigValue::Integer(MAX_QUERY_SAMPLES_MIN)),
+        max: Some(ConfigValue::Integer(MAX_QUERY_SAMPLES_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Maximum number of samples one command may materialize across all matched \
+                      series; unlike COUNT this is a query-wide total (0 = unlimited)",
+        storage: ConfigStorage::I64 {
+            cell: || &MAX_QUERY_SAMPLES,
+            validate: None,
+        },
+    },
+    ConfigDesc {
+        name: "ts-query-scan-budget",
+        read: read_query_scan_budget,
+        kind: ConfigType::Integer,
+        default: ConfigValue::Integer(QUERY_SCAN_BUDGET_DEFAULT),
+        min: Some(ConfigValue::Integer(QUERY_SCAN_BUDGET_MIN)),
+        max: Some(ConfigValue::Integer(QUERY_SCAN_BUDGET_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Maximum number of candidate label values one command may examine while \
+                      planning, shared across all its matchers (0 = unlimited)",
+        storage: ConfigStorage::I64 {
+            cell: || &QUERY_SCAN_BUDGET,
+            validate: None,
+        },
+    },
+    ConfigDesc {
+        name: "ts-query-timeout-ms",
+        read: read_query_timeout,
+        kind: ConfigType::Duration,
+        default: ConfigValue::DurationMs(QUERY_TIMEOUT_DEFAULT_MS as i64),
+        min: Some(ConfigValue::DurationMs(QUERY_TIMEOUT_MIN_MS)),
+        max: Some(ConfigValue::DurationMs(QUERY_TIMEOUT_MAX_MS)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Wall-clock deadline in milliseconds for a filtered query (0 = no deadline)",
+        storage: ConfigStorage::Str {
+            cell: || &QUERY_TIMEOUT_STRING,
+            apply: update_query_timeout,
+        },
+    },
+    ConfigDesc {
+        name: "ts-max-filters-per-command",
+        read: read_max_filters_per_command,
+        kind: ConfigType::Integer,
+        default: ConfigValue::Integer(MAX_FILTERS_PER_COMMAND_DEFAULT),
+        min: Some(ConfigValue::Integer(MAX_FILTERS_PER_COMMAND_MIN)),
+        max: Some(ConfigValue::Integer(MAX_FILTERS_PER_COMMAND_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Maximum number of label matchers accepted across all selectors in one \
+                      command",
+        storage: ConfigStorage::I64 {
+            cell: || &MAX_FILTERS_PER_COMMAND,
+            validate: None,
+        },
+    },
+    ConfigDesc {
+        name: "ts-max-regex-length",
+        read: read_max_regex_length,
+        kind: ConfigType::Integer,
+        default: ConfigValue::Integer(MAX_REGEX_LENGTH_DEFAULT),
+        min: Some(ConfigValue::Integer(MAX_REGEX_LENGTH_MIN)),
+        max: Some(ConfigValue::Integer(MAX_REGEX_LENGTH_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Maximum length in bytes of a raw regex pattern in a label matcher",
+        storage: ConfigStorage::I64 {
+            cell: || &MAX_REGEX_LENGTH,
+            validate: None,
+        },
+    },
+    ConfigDesc {
+        name: "ts-query-limit-mode",
+        read: read_query_limit_mode,
+        kind: ConfigType::Enum,
+        default: ConfigValue::str(QUERY_LIMIT_MODE_DEFAULT_STRING),
+        min: None,
+        max: None,
+        flags: ConfigurationFlags::DEFAULT,
+        description: "What a query budget breach does: warn (count and log, command succeeds) \
+                      or enforce (fail the command)",
+        storage: ConfigStorage::Str {
+            cell: || &QUERY_LIMIT_MODE_STRING,
+            apply: update_query_limit_mode,
+        },
+    },
+    ConfigDesc {
         name: "ts-index-persist",
         read: read_index_persist,
         kind: ConfigType::Boolean,
@@ -1275,6 +1608,15 @@ mod tests {
         ("ts-fanout-command-timeout", "5000"),
         ("ts-cluster-map-expiration-ms", "750"),
         ("ts-outliers-max-samples", "1000000"),
+        // Query resource limits. Three of the four budgets ship off and the mode ships as
+        // `warn`, so this release changes no query's outcome; see `QueryLimitMode`.
+        ("ts-max-matched-series", "0"),
+        ("ts-max-query-samples", "0"),
+        ("ts-query-scan-budget", "5000000"),
+        ("ts-query-timeout-ms", "0"),
+        ("ts-max-filters-per-command", "32"),
+        ("ts-max-regex-length", "1024"),
+        ("ts-query-limit-mode", "warn"),
         ("ts-index-persist", "yes"),
         ("debug-mode", "no"),
     ];
@@ -1706,5 +2048,69 @@ mod tests {
             CompatibilityMode::default().as_str(),
             COMPATIBILITY_MODE_DEFAULT_STRING
         );
+    }
+
+    #[test]
+    fn test_query_limit_mode_parsing() {
+        assert_eq!(
+            QueryLimitMode::try_from("warn").unwrap(),
+            QueryLimitMode::Warn
+        );
+        assert_eq!(
+            QueryLimitMode::try_from("enforce").unwrap(),
+            QueryLimitMode::Enforce
+        );
+        // CONFIG SET values arrive as-typed, so accept any casing.
+        assert_eq!(
+            QueryLimitMode::try_from("ENFORCE").unwrap(),
+            QueryLimitMode::Enforce
+        );
+        assert!(QueryLimitMode::try_from("").is_err());
+        assert!(QueryLimitMode::try_from("off").is_err());
+        assert!(QueryLimitMode::try_from("yes").is_err());
+
+        // The registered default must round-trip, or CONFIG GET would report a
+        // value the set-callback rejects.
+        assert_eq!(
+            QueryLimitMode::try_from(QUERY_LIMIT_MODE_DEFAULT_STRING).unwrap(),
+            QueryLimitMode::default()
+        );
+        assert_eq!(
+            QueryLimitMode::default().as_str(),
+            QUERY_LIMIT_MODE_DEFAULT_STRING
+        );
+        assert!(!QueryLimitMode::Warn.is_enforcing());
+        assert!(QueryLimitMode::Enforce.is_enforcing());
+    }
+
+    /// The limits ship inert: every budget defaults to "off" except the scan budget, which
+    /// defaults high, and the mode defaults to `warn` so even that one only logs. A change
+    /// here is a change to what an upgrade does to a running deployment.
+    #[test]
+    fn query_limits_ship_inert() {
+        assert_eq!(max_matched_series(), 0, "max-matched-series must ship off");
+        assert_eq!(max_query_samples(), 0, "max-query-samples must ship off");
+        assert_eq!(query_timeout(), None, "query-timeout must ship off");
+        assert_eq!(query_scan_budget(), QUERY_SCAN_BUDGET_DEFAULT as u64);
+        assert_eq!(query_limit_mode(), QueryLimitMode::Warn);
+        assert!(!are_query_limits_enforced());
+    }
+
+    /// Every query-limit parameter must be settable at runtime: the whole rollout plan is
+    /// "observe in warn mode, then turn enforcement on without a restart".
+    #[test]
+    fn query_limit_configs_are_mutable() {
+        for name in [
+            "ts-max-matched-series",
+            "ts-max-query-samples",
+            "ts-query-scan-budget",
+            "ts-query-timeout-ms",
+            "ts-max-filters-per-command",
+            "ts-max-regex-length",
+            "ts-query-limit-mode",
+        ] {
+            let desc = find_config(name).unwrap_or_else(|| panic!("{name} is not registered"));
+            assert!(desc.is_mutable(), "{name} must be settable at runtime");
+        }
     }
 }
