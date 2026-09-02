@@ -1,0 +1,337 @@
+# Filter DoS Remediation Plan
+
+**Status:** plan, not implemented
+**Date:** 2026-09-02
+**Resolves:** the open findings in [`filter-dos-audit.md`](filter-dos-audit.md) (F2, F3, F5–F9) and the
+`proposal.md` row "No cap on matched series, materialized samples, query range, or matchers; `RM_Yield`
+is never called; no query timeout or cancellation."
+
+---
+
+## 0. Where the code is today
+
+The audit's file references have drifted. Current locations for every choke point the plan touches:
+
+| Concern | Current location |
+|---|---|
+| Selector boundedness (F1, done) | `SeriesSelector::is_bounded` in `src/labels/filters.rs`; enforced by `validate_selector_list` in `src/commands/command_parser.rs:889` |
+| Planner "seed with all postings" | `src/series/index/postings/planner.rs:64` (still unguarded, now dead on valid paths) |
+| Label-value scan loop (F3) | `postings_for_label_matching` in `src/series/index/postings/terms.rs:176` |
+| Expensive matcher shapes | `handle_regex_equal_match` / `handle_regex_not_equal_match` / `handle_contains` / `handle_not_contains` in `src/series/index/postings/predicate.rs` |
+| Bitmap-to-guards choke point (F5, F6) | `series_by_selectors`, `series_keys_by_selectors`, `count_series_by_selectors`, `query_labels_distinct` in `src/series/index/querier.rs`; all funnel through `resolve_series_keys` then `collect_series_from_postings` / `collect_series_keys` / `count_series_from_postings` |
+| Per-series materialization (F2) | `handle_non_grouped` (`src/series/mrange.rs:310`) and `handle_grouping` (`:372`, clears `range.count` at `:390`) |
+| MDEL path | `delete_series_by_selectors` in `src/series/multi_del.rs` |
+| Fanout timeout (F8) | `get_timeout` in `src/fanout/fanout_command.rs:33`; request shape `MultiRangeRequest` in `proto/v1/request.proto:89` |
+| Config registration | `ConfigDesc` table in `src/config.rs` (~line 980 onward); atomics + `read_*`/`update_*` pairs above it |
+| Blocking-client precedent (F9) | `src/common/block_on_keys.rs`, `src/common/threads/mod.rs`, `src/common/replies/thread_safe_reply_context.rs`, used by `ts_read.rs` and `ts_outliers.rs` |
+| `RM_Yield` | Not wrapped by `valkey-module 0.1.11`'s `Context`; the raw binding `ValkeyModule_Yield` exists in the bindgen output |
+
+Nothing in the tree today measures scan work, matched cardinality, or elapsed time inside a filtered
+command.
+
+---
+
+## 1. Design: one `QueryBudget` threaded through the pipeline
+
+Rather than five unrelated checks, introduce a single per-command budget object and pass it down the
+existing call chain. Every limit is a field on it; every hot loop charges it; every rejection reports
+which field tripped.
+
+```rust
+// src/series/query_budget.rs (new)
+pub struct QueryBudget {
+    deadline: Option<Instant>,          // ts-query-timeout-ms
+    scan_remaining: Cell<u64>,          // ts-query-scan-budget
+    max_matched_series: u64,            // ts-max-matched-series
+    samples_remaining: AtomicU64,       // ts-max-query-samples (shared across par workers)
+    mode: LimitMode,                    // Enforce | WarnOnly
+    stats: QueryStats,                  // scanned, matched, samples, elapsed (for TS.DEBUG / slowlog)
+}
+```
+
+Key properties:
+
+- **Built once per command** from the live config atomics, at the top of the command handler,
+  after argument parsing. Constructing it is a handful of atomic loads.
+- **`WarnOnly` mode** makes every `charge*` call log instead of error. This is the rollout lever
+  (§4): ship with limits on but `warn-only`, flip to `enforce` a release later.
+- **Deadline checks are amortized**: the scan loop and materialization loop check `Instant::now()`
+  only every 4096 iterations, so the cost of a disabled or generous deadline is nil.
+- **The sample counter is atomic** because `handle_non_grouped` and `handle_grouping` run under
+  `orx_parallel`; a `Cell` would not cross the fan-out. The scan counter can stay a `Cell` because
+  planning is single-threaded under the postings read lock.
+- **Cluster-aware**: the coordinator computes a per-shard share and ships it in the fanout request
+  (§2.7), so "max" means the same thing on one node and on twelve.
+
+The `ValkeyError` surfaced on rejection carries the limit name, the configured value, and the observed
+value: `TSDB: query exceeded ts-max-matched-series (limit 100000, matched 412873)`.
+
+---
+
+## 2. Work items
+
+Ordered so each step is independently shippable and tested, and so the highest-leverage guards land
+first. Items 2.1–2.4 are the P1 the audit asks for; 2.5–2.8 are its P2/P3.
+
+### 2.1 Config surface and the `QueryBudget` type
+
+Add to `src/config.rs`, following the `ts-fanout-command-timeout` / `ts-index-build-max-memory`
+patterns already there:
+
+| Config | Type | Default | Min / Max | Live-settable |
+|---|---|---|---|---|
+| `ts-max-matched-series` | integer | `0` (off) | 0 / 10,000,000 | yes |
+| `ts-max-query-samples` | integer | `0` (off) | 0 / 2^40 | yes |
+| `ts-query-scan-budget` | integer | `5000000` | 0 (off) / 2^32 | yes |
+| `ts-query-timeout-ms` | duration | `0` (off) | 0 / 600000 | yes |
+| `ts-max-filters-per-command` | integer | `32` | 1 / 1024 | yes |
+| `ts-max-regex-length` | integer | `1024` | 64 / 65536 | yes |
+| `ts-query-limit-mode` | enum `enforce` / `warn` | `warn` | | yes |
+
+Also:
+
+- New error constants in `src/error_consts.rs` (one per limit, plus a formatted-`String` variant
+  that includes the numbers).
+- New module `src/series/query_budget.rs` with `QueryBudget`, `QueryStats`, and `LimitMode`.
+- Unit tests for `charge_scan`, `charge_samples`, `check_deadline`, and the warn-only fallthrough.
+
+Nothing else changes yet. This step is pure plumbing and can merge alone.
+
+### 2.2 Stage-1 caps: matcher count and pattern length (closes the open half of F4)
+
+In `parse_series_selector_list` / `validate_selector_list` (`command_parser.rs`):
+
+- Count matchers across every selector in the command (sum over `SeriesSelector::len()` for `And`,
+  and over every branch for `Or`); reject above `ts-max-filters-per-command`.
+- In `src/labels/regex.rs`'s shared `build()`, reject raw patterns longer than `ts-max-regex-length`
+  before calling `RegexBuilder`. This runs before the existing `size_limit` and is the cheap first
+  gate.
+- Add a defensive guard at `planner.rs:64`: if `has_subtracting_matchers && !has_intersecting_matchers`,
+  return an error instead of seeding with `all()`. The audit calls this dead code on current paths;
+  making it an error rather than a silent full scan means a future programmatic caller cannot reopen F1.
+
+Tests: parser tests for both caps; a planner test that builds a `SeriesSelector` directly (bypassing
+the parser) and asserts the error.
+
+### 2.3 Matched-series cap at the querier choke point (closes F5, F7, most of F2 blast radius)
+
+In `src/series/index/querier.rs`, every public entry (`series_by_selectors`, `series_keys_by_selectors`,
+`count_series_by_selectors`, `query_labels_distinct`) calls `postings_for_selectors` then
+`resolve_series_keys`. Insert one check between them:
+
+```rust
+let series_refs = postings.postings_for_selectors(selectors, budget)?;
+budget.check_matched(series_refs.cardinality())?;   // O(#containers), before any key is opened
+```
+
+This is a single line per entry point and bounds every command that opens keys: `TS.MRANGE`,
+`TS.MREVRANGE`, `TS.MGET`, `TS.MDEL`, `TS.CARD`, `TS.QUERYINDEX`, `TS.QUERYLABELS`, and the
+label-search family (which goes through `label_search_utils.rs`).
+
+Per-command policy on breach (from audit §6): **error** for MRANGE/MREVRANGE/MGET/MDEL/CARD;
+**truncate with a trailing marker** is *not* adopted for QUERYINDEX/label commands in this pass —
+error everywhere, because a truncated key list is a correctness hazard for scripts that pipe it into
+`TS.MDEL`. Revisit if operators ask.
+
+Signature change: `postings_for_selectors` and `postings_for_label_filters` (`planner.rs:263,279`)
+gain a `&QueryBudget` parameter so 2.4 can charge inside the planner. Thread it from each command
+handler through `series_by_selectors` and friends.
+
+Tests: Rust tests in `postings_query_tests.rs` with a synthetic index above the cap; pytest
+integration tests asserting the error text and that `CONFIG SET ts-max-matched-series 0` disables it.
+
+### 2.4 Scan budget and deadline inside the label-value scan (closes F3)
+
+In `postings_for_label_matching` (`terms.rs:176`), charge one unit per candidate value visited and
+check the deadline every 4096 iterations:
+
+```rust
+for (i, (key, map)) in self.index.prefix(prefix.as_bytes()).enumerate() {
+    budget.charge_scan(1)?;
+    if i & 0xFFF == 0 { budget.check_deadline()?; }
+    ...
+}
+```
+
+`postings_for_label_matching` currently returns `PostingsBitmap`; it becomes
+`ValkeyResult<PostingsBitmap>`, and its callers in `predicate.rs` (`handle_regex_equal_match`,
+`handle_regex_not_equal_match`, `handle_contains`, `handle_not_contains`) propagate the error. The
+budget is shared across all matchers in the command, per audit §5.3, so adding matchers does not
+multiply the allowance.
+
+Stats: record `scanned_values` on `QueryStats` here so 2.6 can expose it.
+
+Tests: a Rust test that builds an index with N distinct values for one label, sets the budget to N/2,
+and asserts that `=~".*zzz"` fails with the scan-budget error while `="exact"` (a direct lookup, never
+entering this loop) succeeds. Benchmark in `benches/` for the regex-no-prefix shape so the
+per-iteration overhead of the charge is measured, not assumed.
+
+### 2.5 Sample budget enforced during materialization (closes F2)
+
+In `mrange.rs`:
+
+- Add `budget: &QueryBudget` to `handle_non_grouped` and `handle_grouping`. The `AtomicU64`
+  `samples_remaining` is shared by every `orx_parallel` worker.
+- Wrap the per-series iterator with a `BudgetedIter` adapter that decrements the shared counter per
+  sample (or per row on the multi-aggregation path at `:340`) and stops with an error flag when it
+  hits zero. `SampleLimit::apply` is the natural place to compose this, since both paths already
+  go through it.
+- Because `.map(...).collect()` under `into_par()` cannot return `Result` cheaply, each worker sets a
+  shared `AtomicBool` on breach and returns an empty result; `process_mrange` checks the flag after
+  `collect()` and returns the error. Peak memory is then `O(budget)` instead of `O(N × COUNT)`,
+  which is the property the audit asks for.
+- In `handle_grouping`, the pre-reduction per-series read is where the budget matters most, since
+  `range.count` is cleared at `:390`. Charging inside the per-series iterator, before reduction,
+  covers it.
+- `TS.MGET` reads one sample per series and is already bounded by 2.3; no change.
+- Deadline check every 4096 samples in the same adapter.
+
+Streaming replies (audit §5.5's structural fix) are **out of scope** for this plan: they conflict
+with the parallel fan-out and with the clustered chunk-compression path, and the shared atomic
+budget gives the same peak-memory bound without the rewrite.
+
+Tests: Rust test with many small series and `ts-max-query-samples` below the total; pytest test that
+`COUNT` alone does not satisfy the budget (i.e. the audit's "operators read COUNT as a total" case is
+now an error, not a silent 16 GB allocation).
+
+### 2.6 Observability: counters, `TS.DEBUG`, and a slow-filter log
+
+Without this, the defaults in 2.1 cannot be tuned and the first operator to hit a limit will disable
+it.
+
+- Global `AtomicU64` counters per rejection reason (`scan_budget`, `matched_series`,
+  `query_samples`, `timeout`, `filters_per_command`, `regex_length`) and per warn-only "would have
+  tripped" event. Expose them via a new `query_limits` section in `src/common/module_info.rs` so
+  they appear in `INFO`.
+- `TS.DEBUG QUERYSTATS <command args...>`: run the planner and cardinality check only (no key opens)
+  and return `scanned_values`, `matched_series`, `estimated_cost`, and `elapsed_us`. Lets an operator
+  evaluate a filter before running it.
+- Slow-filter log: when a filtered command's `QueryStats.elapsed` exceeds a new
+  `ts-slow-filter-log-ms` (default `0` = off), log the filter text, matched, scanned, and elapsed at
+  `notice` level. This is the data source for choosing the enforce-mode defaults.
+
+### 2.7 Cluster composition (closes F8)
+
+- Add `optional QueryBudgetShare budget = 11` to `MultiRangeRequest` and the equivalent field to
+  `MultiGetRequest`, `MDelRequest`, `MetaQueryRequest`, `QueryLabelsRequest`, and
+  `LabelSearchRequest` in `proto/v1/request.proto`, carrying `max_matched_series`,
+  `max_samples`, `scan_budget`, and `deadline_remaining_ms`.
+- Coordinator: divide `max_matched_series` and `max_samples` evenly across targeted shards (integer
+  division, rounding up so a small limit never becomes zero) and set `deadline_remaining_ms` from
+  the coordinator's own deadline. The scan budget is *not* divided: scan work is per-shard and does
+  not sum at the coordinator.
+- Shard: build its `QueryBudget` from the request field when present, falling back to local config
+  when absent (a peer on an older version still works; it just enforces its local limit).
+- Coordinator: after merging, re-check the total matched and sample counts against the undivided
+  limit. This catches skew where one shard used less than its share and another more.
+- Fanout timeout: on `FanoutError::timeout()`, the coordinator today only stops waiting. Shards
+  carrying `deadline_remaining_ms` will now stop on their own at roughly the same instant, which is
+  the cancellation the audit says is missing. No new RPC is needed.
+
+Tests: the `*_cme` pytest suites (see the cluster harness memory) gain cases where the coordinator
+limit is below `shards × per-shard matches`, asserting the error surfaces at the coordinator.
+
+### 2.8 Yielding and off-thread execution (closes F9 incrementally)
+
+Two stages, the first cheap and the second structural:
+
+**2.8a `RM_Yield` in the hot loops.** Add a thin `Context::yield_to_clients(busy_reply)` wrapper
+in `src/common/context.rs` over the raw `ValkeyModule_Yield` binding (the `valkey-module` crate does
+not wrap it). Call it from the same amortized checkpoints as the deadline check (every 4096 scan
+iterations and every 4096 materialized samples), guarded by a `ts-query-yield-interval` config
+(default: yield after 100 ms of elapsed time, `0` = never). `RM_Yield` lets the server process
+other clients' commands (replies with `-BUSY` for non-allowed commands), which converts a server-wide
+stall into a slow single query. Constraints:
+
+- Yield only when no postings lock is held. The scan loop in `terms.rs` runs *under* the postings
+  read lock, and `RM_Yield` can run other module commands that take the write lock. So the scan-loop
+  checkpoint may only check the deadline; the **materialization** loop (after `resolve_series_keys`
+  releases the guard) is where yields go. Document this on the checkpoint call site.
+- `orx_parallel` workers are not the main thread; yield only from the main thread. The
+  `handle_non_grouped` fan-out therefore yields *between* batches, not inside workers: chunk `metas`
+  into batches of, say, 256 series, yield between batches, and let the atomic sample budget short-
+  circuit the remaining batches after a breach.
+- Yielding is unsafe while the module holds open `SeriesGuard`s if another command can delete those
+  keys. Verify against the existing `block_on_keys.rs` / stale-id machinery before enabling by
+  default; if unsafe, keep the flag default at `0` and document.
+
+**2.8b Blocking-client execution for filtered reads.** Follow the `ts_read.rs` / `ts_outliers.rs`
+pattern: resolve keys on the main thread (cheap, index only, ACL check), block the client, do
+materialization on the thread pool via `ThreadSafeReplyContext`, unblock with the reply. This is the
+proper fix and removes the need for 2.8a on the read path, but `Context` is not `Send` and every
+`SeriesGuard` is tied to it, so it requires copying sample data out under the main thread or
+adopting the same snapshot approach `fanout_client_command.rs` uses. Scope it as its own follow-on
+after 2.1–2.7 are in and measured; `TS.MDEL` stays on the main thread (it mutates keyspace).
+
+### 2.9 Cost-based pre-flight rejection (audit §5.4, optional)
+
+`LabelFilter::cost()` in `filters.rs` and label cardinality in `posting_stats.rs` already exist.
+Multiply them per matcher, sum per command, and reject above `ts-query-cost-budget` with a message
+that names the label, its cardinality, and the suggested fix (add a literal prefix, use `startswith`).
+This is a heuristic gate in front of 2.4's exact budget. Ship it last, `warn`-only, and only promote to
+`enforce` if the slow-filter log shows it would have caught real queries that the scan budget did not.
+
+---
+
+## 3. Sequencing and PR boundaries
+
+| PR | Contents | Depends on | Behavior change for valid queries |
+|---|---|---|---|
+| 1 | 2.1 config + `QueryBudget` + errors | — | none |
+| 2 | 2.2 stage-1 caps + planner guard | 1 | rejects >32 matchers or >1 KB regex |
+| 3 | 2.3 matched-series cap (warn-only default) | 1 | none in warn mode |
+| 4 | 2.4 scan budget + deadline in scan loop | 1, 3 (signature) | none in warn mode |
+| 5 | 2.5 sample budget in mrange | 1 | none in warn mode |
+| 6 | 2.6 observability | 3, 4, 5 | none |
+| 7 | 2.7 cluster propagation | 3, 4, 5 | none |
+| 8 | 2.8a yield | 5 | none (flag default off until verified safe) |
+| 9 | 2.8b blocking reads | 8 | latency profile only |
+| 10 | 2.9 cost pre-flight | 4, 6 | none in warn mode |
+
+PRs 1–5 are the minimum to mark the `proposal.md` row closed for caps and timeout. PR 8 closes the
+`RM_Yield` clause.
+
+---
+
+## 4. Rollout
+
+1. Land PRs 1–7 with `ts-query-limit-mode warn`. Every limit is evaluated and counted, none is
+   enforced except the stage-1 caps (2.2), which have no realistic false-positive case.
+2. Run the compat fuzzer and the full pytest suite in both modes. The fuzzer needs the subject in
+   `ts-compatibility-mode strict` (see memory); add a run with `ts-query-limit-mode enforce` and
+   the defaults from 2.1 to confirm no fuzz-generated query trips a limit spuriously.
+3. Gather one release of `INFO query_limits` counters and slow-filter logs from real deployments.
+4. Flip `ts-query-limit-mode` default to `enforce` and set `ts-max-matched-series` to `100000` and
+   `ts-max-query-samples` based on observed p99 × safety factor. Note in the changelog that
+   `COUNT` is per-series and the sample budget is the total.
+
+---
+
+## 5. Test and benchmark plan
+
+- **Unit (Rust)**: `query_budget.rs` charge/deadline/warn semantics; planner guard; scan budget with
+  a synthetic high-cardinality label; sample budget under `orx_parallel`; cardinality check before
+  any key open (assert via a counting `get_timeseries` shim or by checking that the stale-id list
+  stays empty).
+- **Integration (pytest)**: every filtered command × every limit: error text, `CONFIG SET` to 0
+  disables, `warn` mode logs and succeeds. Cluster variants in the `*_cme` files.
+- **Benchmarks**: extend `benches/` with (a) `=~".*zzz"` against 1M distinct values, (b)
+  `TS.MRANGE` over 10k series × 10k samples, (c) the same with limits set just above the workload.
+  Report p50/p95 and peak RSS before and after PRs 4 and 5. The audit's §8 evidence matrix is
+  currently "not benchmarked" for every open finding; these numbers close that gap and set the
+  enforce-mode defaults.
+- **Live reproduction**: run the audit's canonical queries against a loaded single node and a 3-shard
+  cluster before and after, capturing main-thread stall time with `redis-cli --latency` from a second
+  client. This is the acceptance test for the `proposal.md` row.
+
+---
+
+## 6. Explicit non-goals
+
+- Streaming replies for `TS.MRANGE` (audit §5.5). The shared atomic sample budget gives the same
+  memory bound without restructuring the fan-out.
+- A global concurrent-memory budget across commands. Per-command caps plus `maxmemory` are the
+  first pass; revisit if counters show concurrency multiplying past the per-command bound.
+- Truncate-with-marker semantics for `TS.QUERYINDEX` and label commands. Error everywhere in this
+  pass.
+- Rewriting `TS.MDEL` to run off-thread.
