@@ -3,7 +3,7 @@
 //! [`Terms`] is the read side of the index, and the only thing the query layers above it
 //! ([`super::predicate`], [`super::planner`]) are handed. It carries four borrows — the term
 //! index, the tombstone set, the hidden set, and the live-id set — which is exactly what reading requires and
-//! nothing more: with no access to `id_to_key` and no `&mut`, a query cannot reach the id
+//! nothing more, plus the budget its scans are charged to: with no access to `id_to_key` and no `&mut`, a query cannot reach the id
 //! directory or mutate the index even by accident.
 //!
 //! Everything here reads `label_index` and therefore masks stale and hidden ids before returning;
@@ -13,28 +13,112 @@
 use super::{EMPTY_BITMAP, HiddenSet, Postings, PostingsBitmap, PostingsIndex, StaleSet};
 use crate::labels::SeriesLabel;
 use crate::series::index::key_buffer::KeyBuffer;
+use crate::series::query_budget::{CHECKPOINT_INTERVAL, QueryBudget};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
-/// A read-only view of the term dictionary. Cheap to copy — it is four references.
+/// The budget handed to [`Postings::terms`], for callers that are not serving a filtered
+/// client command: the write path, the duplicate check on a new series, and tests.
+///
+/// Safe to share process-wide precisely because it is unlimited — every limit is `0` and there
+/// is no deadline, so no charge against it can ever trip, and its accumulated counters are
+/// never read. A command that *does* need bounding is handed its own through
+/// [`Postings::terms_with_budget`].
+static UNBUDGETED: LazyLock<QueryBudget> = LazyLock::new(QueryBudget::unlimited);
+
+/// A walk of the term dictionary, charged to a [`QueryBudget`] per entry examined.
+///
+/// Wraps the walk *before* its predicate is applied: the cost of a scan is the entries it
+/// tests, not the ones it keeps. The count is kept in a local and flushed every
+/// [`CHECKPOINT_INTERVAL`] entries, which is also where the wall-clock deadline is checked.
+/// One contended `fetch_add` per label value would sit in the hottest loop in the query
+/// engine, next to work as cheap as a `memcmp`. Detection is therefore late by up to one
+/// interval, which is irrelevant against any limit worth configuring.
+///
+/// A breach under enforcement *ends the walk early*, so whatever was built from it is
+/// incomplete. The breach is recorded in the budget, and
+/// [`postings_for_selectors`](Terms::postings_for_selectors), the only way to reach a scan
+/// with a real budget, fails on it before returning any bitmap. In warn mode the walk always
+/// completes.
+///
+/// The walk never *yields* to the server: it runs under the postings read lock, and
+/// `RM_Yield` can run another module command that takes the write lock. Yielding belongs in
+/// the materialization loop, after the guard is released (see plan §2.8a).
+struct Charged<'b, I> {
+    entries: I,
+    budget: &'b QueryBudget,
+    pending: u64,
+    done: bool,
+}
+
+impl<I> Charged<'_, I> {
+    /// Charge the entries counted since the last flush. `false` when the walk must stop.
+    #[cold]
+    fn flush(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.pending);
+        self.budget.charge_scan(pending).is_ok() && self.budget.check_deadline().is_ok()
+    }
+}
+
+impl<I: Iterator> Iterator for Charged<'_, I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        if self.done {
+            return None;
+        }
+        if self.pending == CHECKPOINT_INTERVAL && !self.flush() {
+            self.done = true;
+            return None;
+        }
+        let entry = self.entries.next();
+        if entry.is_some() {
+            self.pending += 1;
+        } else {
+            // The partial batch counts too, or every scan shorter than one interval would be
+            // free and a query could evade the budget by spreading work across many matchers.
+            self.flush();
+            self.done = true;
+        }
+        entry
+    }
+}
+
+/// A read-only view of the term dictionary. Cheap to copy — it is five references.
 #[derive(Clone, Copy)]
 pub(super) struct Terms<'a> {
     index: &'a PostingsIndex,
     stale: &'a StaleSet,
     hidden: &'a HiddenSet,
     all: &'a PostingsBitmap,
+    /// The budget every scan below charges. Carried here rather than passed to each method
+    /// because the scans are reached through a dozen predicate handlers, and a budget that has
+    /// to be threaded by hand is a budget some future handler will forget.
+    pub(super) budget: &'a QueryBudget,
 }
 
 impl Postings {
-    /// Borrow the read side of the index. This is the entry point for all querying.
+    /// Borrow the read side of the index, unbudgeted. For callers that are not serving a
+    /// filtered client command — see [`UNBUDGETED`]. Query paths use
+    /// [`Postings::terms_with_budget`].
     #[inline]
     pub(super) fn terms(&self) -> Terms<'_> {
+        self.terms_with_budget(&UNBUDGETED)
+    }
+
+    /// Borrow the read side of the index for a command, charging its scans against `budget`.
+    /// The caller must check the budget for a breach before using a result: see [`Charged`].
+    #[inline]
+    pub(super) fn terms_with_budget<'a>(&'a self, budget: &'a QueryBudget) -> Terms<'a> {
         Terms {
             index: &self.label_index,
             stale: &self.stale_ids,
             hidden: &self.hidden_ids,
             all: &self.all_postings,
+            budget,
         }
     }
 
@@ -71,6 +155,17 @@ impl<'a> Terms<'a> {
     #[inline]
     pub(super) fn all(self) -> &'a PostingsBitmap {
         self.all
+    }
+
+    /// `entries`, a walk of the dictionary, charged to the command's scan budget.
+    #[inline]
+    fn charged<I: Iterator>(self, entries: I) -> Charged<'a, I> {
+        Charged {
+            entries,
+            budget: self.budget,
+            pending: 0,
+            done: false,
+        }
     }
 
     /// Drop stale and hidden ids from `postings`. See [`StaleSet::mask`].
@@ -198,7 +293,10 @@ impl<'a> Terms<'a> {
     /// Postings of every series that has the label `label_name`, whatever its value.
     pub(super) fn postings_for_all_label_values(self, label_name: &str) -> Cow<'a, PostingsBitmap> {
         let prefix = KeyBuffer::for_prefix(label_name);
-        self.union_of(self.index.prefix(prefix.as_bytes()).map(|(_, map)| map))
+        self.union_of(
+            self.charged(self.index.prefix(prefix.as_bytes()))
+                .map(|(_, map)| map),
+        )
     }
 
     /// `postings_for_label_values` returns a `PostingsBitmap` for the label pairs.
@@ -222,6 +320,10 @@ impl<'a> Terms<'a> {
     /// `postings_for_label_matching` returns postings having a label with the given name and a value
     /// for which `match_fn` returns true. If no postings are found having at least one matching label,
     /// an empty bitmap is returned.
+    ///
+    /// This is the loop the scan budget exists for. It runs `match_fn` — for a regex matcher
+    /// with no literal prefix, a full regex execution — against every distinct value of `name`,
+    /// and may match nothing at all, so a cap on the *result* never sees it coming.
     pub(super) fn postings_for_label_matching<F, STATE>(
         self,
         name: &str,
@@ -234,8 +336,7 @@ impl<'a> Terms<'a> {
         let prefix = KeyBuffer::for_prefix(name);
         let start_pos = prefix.len();
         self.union_of(
-            self.index
-                .prefix(prefix.as_bytes())
+            self.charged(self.index.prefix(prefix.as_bytes()))
                 .filter(|(key, _)| match_fn(key.sub_string(start_pos), state))
                 .map(|(_, map)| map),
         )
@@ -263,17 +364,16 @@ impl<'a> Terms<'a> {
                 // so only the shortest are walked. One union over every walk, not one per
                 // prefix folded together.
                 let start_pos = name.len() + 1;
-                let keep = &keep;
+                let entries = minimal_prefixes(prefixes.iter().copied())
+                    .into_iter()
+                    .flat_map(move |prefix| {
+                        let search_prefix = KeyBuffer::for_label_value_prefix(name, prefix);
+                        self.index.prefix(&search_prefix)
+                    });
                 self.union_of(
-                    minimal_prefixes(prefixes.iter().copied())
-                        .into_iter()
-                        .flat_map(move |prefix| {
-                            let search_prefix = KeyBuffer::for_label_value_prefix(name, prefix);
-                            self.index
-                                .prefix(&search_prefix)
-                                .filter(move |(key, _)| keep(key.sub_string(start_pos)))
-                                .map(|(_, map)| map)
-                        }),
+                    self.charged(entries)
+                        .filter(|(key, _)| keep(key.sub_string(start_pos)))
+                        .map(|(_, map)| map),
                 )
             }
             ValueSource::All => {
@@ -351,9 +451,15 @@ impl<'a> Terms<'a> {
     ///
     /// # Returns
     /// A `PostingsBitmap` that contains the union of all postings that match the given label and prefix.
+    ///
+    /// A literal prefix narrows the walk but does not bound it: `^="a"` over a high-cardinality
+    /// label can visit nearly every value, so it is charged like a full scan.
     pub(super) fn postings_by_prefix(self, label: &str, prefix: &str) -> Cow<'a, PostingsBitmap> {
         let search_prefix = KeyBuffer::for_label_value_prefix(label, prefix);
-        self.union_of(self.index.prefix(&search_prefix).map(|(_, map)| map))
+        self.union_of(
+            self.charged(self.index.prefix(&search_prefix))
+                .map(|(_, map)| map),
+        )
     }
 
     pub(super) fn postings_by_prefix_and_predicate<F>(
@@ -368,8 +474,7 @@ impl<'a> Terms<'a> {
         let search_prefix = KeyBuffer::for_label_value_prefix(label, prefix);
         let start_pos = label.len() + 1;
         self.union_of(
-            self.index
-                .prefix(&search_prefix)
+            self.charged(self.index.prefix(&search_prefix))
                 .filter(|(key, _)| predicate(key.sub_string(start_pos)))
                 .map(|(_, map)| map),
         )

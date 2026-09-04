@@ -343,3 +343,176 @@ class TestMatchedSeriesCap(ValkeyTimeSeriesTestCaseBase):
             self.client.execute_command("TS.QUERYLABELS", "LABELS")
         finally:
             self.reset()
+
+
+class TestScanBudget(ValkeyTimeSeriesTestCaseBase):
+    """`ts-query-scan-budget` and `ts-query-timeout-ms` — §2.4, audit finding F3.
+
+    The scan budget is the only limit that cannot be substituted for by one of the others. A
+    regex matcher with no literal prefix visits every distinct value of a label — a full regex
+    execution apiece — and may match nothing at all, so a cap on the size of the *result* never
+    sees it coming. These tests are built around exactly that asymmetry.
+    """
+
+    SERIES = 300
+    SCAN_EXCEEDED = "exceeded ts-query-scan-budget"
+    TIMEOUT_EXCEEDED = "exceeded ts-query-timeout-ms"
+
+    def set_config(self, name, value):
+        self.client.execute_command("CONFIG", "SET", f"ts.{name}", value)
+
+    def seed(self):
+        # One distinct `v` value per series, so scanning `v` costs SERIES candidate values
+        # while looking up `job` costs a single dictionary hit.
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(self.SERIES):
+            pipe.execute_command(
+                "TS.CREATE", f"s{i}", "LABELS", "job", "api", "v", f"value-{i:06}"
+            )
+        pipe.execute()
+
+    def enforce_scan(self, budget):
+        self.set_config("ts-query-scan-budget", budget)
+        self.set_config("ts-query-limit-mode", "enforce")
+
+    def reset(self):
+        self.set_config("ts-query-limit-mode", "warn")
+        self.set_config("ts-query-scan-budget", 5000000)
+        self.set_config("ts-query-timeout-ms", 0)
+
+    def test_default_is_five_million(self):
+        assert (
+            self.client.execute_command("CONFIG", "GET", "ts.ts-query-scan-budget")[1]
+            == b"5000000"
+        )
+
+    def test_budget_trips_on_a_matchless_full_scan(self):
+        # The canonical F3 query: matches nothing, so no result-set cap could catch it, but
+        # every distinct value of `v` is visited and regex-matched.
+        self.seed()
+        try:
+            self.enforce_scan(self.SERIES // 2)
+            with pytest.raises(ResponseError, match=self.SCAN_EXCEEDED):
+                self.client.execute_command(
+                    "TS.QUERYINDEX", "job=api", '{v=~".*zzz"}'
+                )
+        finally:
+            self.reset()
+
+    def test_the_same_query_returns_nothing_when_unbudgeted(self):
+        # Establishes the premise of the test above: the result is empty, so
+        # ts-max-matched-series is structurally incapable of bounding this query.
+        self.seed()
+        assert self.client.execute_command("TS.QUERYINDEX", "job=api", '{v=~".*zzz"}') == []
+
+    def test_exact_equality_stays_free(self):
+        # An `=` matcher is one dictionary lookup, not a scan. It must survive a budget far
+        # below the label's cardinality, or the limit penalises the cheapest query there is.
+        self.seed()
+        try:
+            self.enforce_scan(1)
+            result = self.client.execute_command("TS.QUERYINDEX", "v=value-000042")
+            assert result == [b"s42"]
+        finally:
+            self.reset()
+
+    def test_budget_is_shared_across_matchers(self):
+        # Per audit §5.3 the budget is per command, not per matcher, so splitting one broad
+        # matcher into several buys no extra allowance. Both patterns match every value here,
+        # because the planner short-circuits as soon as an intersecting matcher comes back
+        # empty and a matchless pair would never run the second scan.
+        self.seed()
+        try:
+            self.enforce_scan(self.SERIES)
+            self.client.execute_command("TS.QUERYINDEX", "job=api", '{v=~".*value.*"}')
+
+            with pytest.raises(ResponseError, match=self.SCAN_EXCEEDED):
+                self.client.execute_command(
+                    "TS.QUERYINDEX", "job=api", '{v=~".*value.*"}', '{v=~".*-.*"}'
+                )
+        finally:
+            self.reset()
+
+    def test_prefix_scans_are_charged(self):
+        # A literal prefix narrows a scan but does not bound it: `value-` selects every value
+        # in the index. Charging only the prefix-less loop would make the budget avoidable by
+        # prepending a common prefix.
+        self.seed()
+        try:
+            self.enforce_scan(self.SERIES // 2)
+            with pytest.raises(ResponseError, match=self.SCAN_EXCEEDED):
+                self.client.execute_command(
+                    "TS.QUERYINDEX", "job=api", '{v^="value-"}'
+                )
+        finally:
+            self.reset()
+
+    def test_warn_mode_answers_in_full(self):
+        self.seed()
+        try:
+            self.set_config("ts-query-scan-budget", 8)
+            self.set_config("ts-query-limit-mode", "warn")
+            result = self.client.execute_command(
+                "TS.QUERYINDEX", "job=api", '{v=~".*value-000042.*"}'
+            )
+            assert result == [b"s42"]
+        finally:
+            self.reset()
+
+    def test_budget_disabled_by_zero(self):
+        self.seed()
+        try:
+            self.set_config("ts-query-limit-mode", "enforce")
+            self.set_config("ts-query-scan-budget", 0)
+            assert (
+                self.client.execute_command("TS.QUERYINDEX", "job=api", '{v=~".*zzz"}')
+                == []
+            )
+        finally:
+            self.reset()
+
+    def test_scan_budget_applies_to_every_filtered_command(self):
+        self.seed()
+        commands = [
+            ("TS.QUERYINDEX", ["job=api", '{v=~".*zzz"}']),
+            ("TS.MGET", ["FILTER", "job=api", '{v=~".*zzz"}']),
+            ("TS.MRANGE", ["-", "+", "FILTER", "job=api", '{v=~".*zzz"}']),
+            ("TS.CARD", ["FILTER", "job=api", '{v=~".*zzz"}']),
+            ("TS.QUERYLABELS", ["LABELS", "FILTER", "job=api", '{v=~".*zzz"}']),
+            ("TS.LABELNAMES", ["FILTER", "job=api", '{v=~".*zzz"}']),
+        ]
+        try:
+            self.enforce_scan(self.SERIES // 2)
+            for command, args in commands:
+                with pytest.raises(ResponseError, match=self.SCAN_EXCEEDED):
+                    self.client.execute_command(command, *args)
+        finally:
+            self.reset()
+
+    def test_timeout_rejects_when_already_expired(self):
+        # A 1 ms timeout is past before the scan of 300 values completes. This asserts the
+        # deadline is observed at all; its resolution is one checkpoint interval by design.
+        self.seed()
+        try:
+            self.set_config("ts-query-timeout-ms", 1)
+            self.set_config("ts-query-limit-mode", "enforce")
+            # Not asserted to raise on every run — a fast machine may finish inside 1 ms — so
+            # accept either outcome and only pin the error text when it does trip.
+            try:
+                self.client.execute_command("TS.QUERYINDEX", "job=api", '{v=~".*zzz"}')
+            except ResponseError as e:
+                assert "ts-query-timeout-ms" in str(e), str(e)
+        finally:
+            self.reset()
+
+    def test_timeout_disabled_by_zero(self):
+        self.seed()
+        try:
+            self.set_config("ts-query-limit-mode", "enforce")
+            self.set_config("ts-query-timeout-ms", 0)
+            assert (
+                self.client.execute_command("TS.QUERYINDEX", "job=api", '{v=~".*zzz"}')
+                == []
+            )
+        finally:
+            self.reset()

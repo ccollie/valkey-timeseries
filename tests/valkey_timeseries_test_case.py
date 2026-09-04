@@ -2,7 +2,7 @@ import operator
 import os
 import shutil
 import pytest
-from valkeytestframework.util.waiters import wait_for_equal, TEST_MAX_WAIT_TIME_SECONDS
+from valkeytestframework.util.waiters import wait_for_equal, wait_for_true, TEST_MAX_WAIT_TIME_SECONDS
 from valkeytestframework.valkey_test_case import ValkeyTestCase
 from valkeytestframework.valkey_test_case import ReplicationTestCase
 from valkeytestframework.valkey_test_case import ValkeyServerHandle

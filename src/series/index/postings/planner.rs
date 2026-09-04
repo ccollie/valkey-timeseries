@@ -57,6 +57,9 @@ impl<'a> Terms<'a> {
             ..
         } in steps
         {
+            // A step whose scan hit an enforced limit left an incomplete set behind: stop here
+            // rather than run the remaining scans of a query that has already failed.
+            self.budget.check_breach()?;
             let filter = match step {
                 Step::Filter(filter) => filter,
                 // Every series whose value passes every member.
@@ -216,7 +219,6 @@ impl<'a> Terms<'a> {
     pub(super) fn postings_for_selectors(
         self,
         selectors: &[SeriesSelector],
-        budget: &QueryBudget,
     ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
         if !selectors.is_empty() && !selectors.iter().any(SeriesSelector::is_bounded) {
             return Err(ValkeyError::Str(UNBOUNDED_SELECTOR));
@@ -242,6 +244,10 @@ impl<'a> Terms<'a> {
             }
         };
 
+        // Before anything else reads `result`: a scan that hit an enforced limit stopped part-way,
+        // so the bitmap built from it is incomplete.
+        self.budget.check_breach()?;
+
         // The matched-series cap, charged here rather than at each `querier.rs` entry point
         // (as the plan sketched) so that it cannot be forgotten by a caller. `TS.CARD` without
         // a date range is why that matters: it counts postings through
@@ -252,7 +258,13 @@ impl<'a> Terms<'a> {
         //
         // `cardinality()` on a roaring bitmap is O(#containers), so this runs before a single
         // key is opened: the cap bounds the *work still to come*, which is the whole point.
-        budget.check_matched(result.cardinality())?;
+        self.budget.check_matched(result.cardinality())?;
+
+        // Planning is not always a scan: a query made entirely of exact-equality matchers is a
+        // handful of dictionary hits and never enters a charged loop, so without this the
+        // deadline would only be observed by queries that were already being counted. One
+        // `Instant::now()` per command is not worth amortizing.
+        self.budget.check_deadline()?;
 
         Ok(result)
     }
@@ -294,9 +306,14 @@ impl Postings {
     pub fn postings_for_selectors<'a>(
         &'a self,
         selectors: &[SeriesSelector],
-        budget: &QueryBudget,
+        budget: &'a QueryBudget,
     ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
-        self.terms().postings_for_selectors(selectors, budget)
+        // `terms_with_budget`, not `terms()`: this is the one construction that puts the
+        // command's budget on the read view, so every scan loop the planner reaches below
+        // charges against it. Going through the unbudgeted `terms()` here would silently
+        // disable the scan budget for the entire query path.
+        self.terms_with_budget(budget)
+            .postings_for_selectors(selectors)
     }
 }
 
@@ -334,6 +351,7 @@ mod tests {
     use super::*;
     use crate::labels::filters::{MatchOp, PredicateValue};
     use crate::series::query_budget::{LimitKind, QueryLimits};
+    use std::time::Duration;
 
     fn filter(label: &str, matcher: PredicateMatch) -> LabelFilter {
         LabelFilter {
@@ -967,8 +985,9 @@ mod tests {
             matcher: PredicateMatch::NotEqual(PredicateValue::String("server-1".to_string())),
         }]);
 
+        let unlimited = QueryBudget::unlimited();
         let err = postings
-            .postings_for_selectors(std::slice::from_ref(&negative), &QueryBudget::unlimited())
+            .postings_for_selectors(std::slice::from_ref(&negative), &unlimited)
             .expect_err("a negative-only selector list would seed from the whole keyspace");
         assert_eq!(err.to_string(), UNBOUNDED_SELECTOR);
 
@@ -979,7 +998,7 @@ mod tests {
             matcher: PredicateMatch::Equal(PredicateValue::String("client-1".to_string())),
         }]);
         let result = postings
-            .postings_for_selectors(&[negative, bounded], &QueryBudget::unlimited())
+            .postings_for_selectors(&[negative, bounded], &unlimited)
             .expect("a bounded sibling makes the list bounded");
         assert_eq!(result.cardinality(), 1);
         assert!(result.contains(2));
@@ -1097,5 +1116,185 @@ mod tests {
             .expect("0 means unlimited");
         assert_eq!(result.cardinality(), 10);
         assert_eq!(budget.breach(), None);
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Scan budget (plan §2.4, audit finding F3).
+    // -------------------------------------------------------------------------------------
+
+    /// An index whose label `v` has `n` distinct values, one series each, plus a constant
+    /// `job="api"` on every series. Scanning `v` therefore costs `n` candidate values while
+    /// looking up `job` costs one dictionary hit — the asymmetry the scan budget is about.
+    fn postings_with_distinct_values(n: u64) -> Postings {
+        let mut postings = Postings::default();
+        for i in 0..n {
+            postings.add_posting_for_label_value(i + 1, "v", &format!("value-{i:06}"));
+            postings.add_posting_for_label_value(i + 1, "job", "api");
+        }
+        postings
+    }
+
+    fn scan_limits(scan_budget: u64) -> QueryLimits {
+        QueryLimits {
+            scan_budget,
+            ..QueryLimits::unlimited()
+        }
+    }
+
+    fn regex_selector(label: &str, pattern: &str) -> SeriesSelector {
+        SeriesSelector::with_filters(vec![
+            LabelFilter::create(MatchOp::Equal, "job", "api").unwrap(),
+            LabelFilter::create(MatchOp::RegexEqual, label, pattern).unwrap(),
+        ])
+    }
+
+    #[test]
+    fn test_scan_budget_trips_on_a_regex_with_no_literal_prefix() {
+        // The canonical F3 shape: `.*zzz` matches nothing, so the result-set cap never fires,
+        // but every one of the 8192 distinct values is visited and regex-matched.
+        let postings = postings_with_distinct_values(8192);
+        let selectors = [regex_selector("v", ".*zzz")];
+
+        let budget = QueryBudget::with_limits(scan_limits(4096), true);
+        let err = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect_err("a full-label scan must be charged");
+        let msg = err.to_string();
+        assert!(msg.contains("ts-query-scan-budget"), "{msg}");
+
+        // ...and the result really is empty, so no cap on matched series could have caught it.
+        let unlimited = QueryBudget::unlimited();
+        let matched = postings
+            .postings_for_selectors(&selectors, &unlimited)
+            .expect("unbudgeted, the same query answers");
+        assert_eq!(matched.cardinality(), 0);
+    }
+
+    #[test]
+    fn test_exact_equality_is_not_charged_as_a_scan() {
+        // An `=` matcher is a single dictionary lookup, not a scan. It must stay free even
+        // under a budget far below the label's cardinality, or the limit would penalise the
+        // cheapest query shape there is.
+        let postings = postings_with_distinct_values(8192);
+        let selectors = [SeriesSelector::with_filters(vec![
+            LabelFilter::create(MatchOp::Equal, "v", "value-000042").unwrap(),
+        ])];
+
+        let budget = QueryBudget::with_limits(scan_limits(1), true);
+        let result = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("an exact lookup never enters a scan loop");
+        assert_eq!(result.cardinality(), 1);
+        assert_eq!(budget.stats().scanned_values, 0);
+    }
+
+    #[test]
+    fn test_scan_budget_is_shared_across_matchers() {
+        // Per audit §5.3: the budget is per command, not per matcher. Two scans that each fit
+        // under the limit must still trip it together, or a caller buys allowance by splitting
+        // one broad matcher into several.
+        let mut postings = postings_with_distinct_values(8192);
+        for i in 0..8192 {
+            postings.add_posting_for_label_value(i + 1, "w", &format!("value-{i:06}"));
+        }
+
+        let one = [regex_selector("v", ".*zzz")];
+        let budget = QueryBudget::with_limits(scan_limits(8192), true);
+        postings
+            .postings_for_selectors(&one, &budget)
+            .expect("a single scan of 8192 values fits exactly");
+
+        // Both patterns match every value, so both scans actually run. Two matchers that
+        // match *nothing* would not prove the point: the planner short-circuits as soon as an
+        // intersecting matcher comes back empty, so the second scan would never happen. They
+        // are on two labels because matchers on one label share a single scan of its values.
+        let two = [SeriesSelector::with_filters(vec![
+            LabelFilter::create(MatchOp::Equal, "job", "api").unwrap(),
+            LabelFilter::create(MatchOp::RegexEqual, "v", ".*value.*").unwrap(),
+            LabelFilter::create(MatchOp::RegexEqual, "w", ".*-.*").unwrap(),
+        ])];
+        let budget = QueryBudget::with_limits(scan_limits(8192), true);
+        let err = postings
+            .postings_for_selectors(&two, &budget)
+            .expect_err("two scans do not each get 8192");
+        assert!(err.to_string().contains("ts-query-scan-budget"));
+    }
+
+    #[test]
+    fn test_prefix_scans_are_charged_too() {
+        // A literal prefix narrows the scan but does not bound it. `value-` selects every
+        // value in the index, so charging only the prefix-less loop would leave the budget
+        // trivially avoidable by prepending a common prefix to the pattern.
+        let postings = postings_with_distinct_values(8192);
+        let selectors = [SeriesSelector::with_filters(vec![
+            LabelFilter::create(MatchOp::Equal, "job", "api").unwrap(),
+            LabelFilter::create(MatchOp::StartsWith, "v", "value-").unwrap(),
+        ])];
+
+        let budget = QueryBudget::with_limits(scan_limits(4096), true);
+        let err = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect_err("a prefix scan over every value must be charged");
+        assert!(err.to_string().contains("ts-query-scan-budget"));
+    }
+
+    #[test]
+    fn test_scan_budget_is_advisory_in_warn_mode() {
+        let postings = postings_with_distinct_values(8192);
+        let selectors = [regex_selector("v", ".*value-000042.*")];
+
+        let budget = QueryBudget::with_limits(scan_limits(16), false);
+        let result = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("warn mode completes the scan");
+        assert_eq!(result.cardinality(), 1, "warn mode must not truncate");
+        assert_eq!(budget.breach(), Some(LimitKind::ScanBudget));
+        assert!(budget.stats().scanned_values >= 8192);
+    }
+
+    #[test]
+    fn test_scan_budget_disabled_by_zero() {
+        let postings = postings_with_distinct_values(8192);
+        let selectors = [regex_selector("v", ".*zzz")];
+        let budget = QueryBudget::with_limits(scan_limits(0), true);
+        postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("0 means unlimited");
+        assert_eq!(budget.breach(), None);
+    }
+
+    #[test]
+    fn test_partial_batches_are_charged() {
+        // Charges are batched by CHECKPOINT_INTERVAL, so a scan shorter than one interval
+        // flushes only at the end. If that flush were missing, every scan under 4096 values
+        // would be free — which is most of them.
+        let postings = postings_with_distinct_values(100);
+        let selectors = [regex_selector("v", ".*zzz")];
+
+        let budget = QueryBudget::unlimited();
+        postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("unlimited");
+        assert_eq!(budget.stats().scanned_values, 100);
+    }
+
+    #[test]
+    fn test_deadline_trips_on_an_already_expired_budget() {
+        // A zero timeout is expired the instant the budget is built, which is the cheapest way
+        // to assert that the deadline is observed at all without making the test wait.
+        let postings = postings_with_distinct_values(64);
+        let selectors = [regex_selector("v", ".*zzz")];
+
+        let budget = QueryBudget::with_limits(
+            QueryLimits {
+                timeout: Some(Duration::from_millis(0)),
+                ..QueryLimits::unlimited()
+            },
+            true,
+        );
+        let err = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect_err("the deadline has already passed");
+        assert!(err.to_string().contains("ts-query-timeout-ms"), "{err}");
     }
 }

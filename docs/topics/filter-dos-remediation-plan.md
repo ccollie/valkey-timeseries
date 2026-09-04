@@ -166,29 +166,51 @@ integration tests asserting the error text and that `CONFIG SET ts-max-matched-s
 
 ### 2.4 Scan budget and deadline inside the label-value scan (closes F3)
 
-In `postings_for_label_matching` (`terms.rs:176`), charge one unit per candidate value visited and
-check the deadline every 4096 iterations:
+**Four loops are charged, not one.** `postings_for_label_matching` is the loop the audit names,
+but three siblings in `terms.rs` visit candidate label values the same way, and charging only the
+first would leave the budget trivially avoidable:
 
-```rust
-for (i, (key, map)) in self.index.prefix(prefix.as_bytes()).enumerate() {
-    budget.charge_scan(1)?;
-    if i & 0xFFF == 0 { budget.check_deadline()?; }
-    ...
-}
-```
+| Loop | Reached by | Why it has to be charged |
+|---|---|---|
+| `postings_for_label_matching` | `=~`, `!~` with no literal prefix; `contains`; `!contains` | The F3 shape itself |
+| `postings_by_prefix_and_predicate` | `=~` *with* a literal prefix | A prefix narrows the scan; it does not bound it |
+| `postings_by_prefix` | `^=`, `^~` | `^="a"` over a high-cardinality label visits nearly every value |
+| `postings_for_all_label_values` | `l=""`, `l!=""`, `.+` regexes, every negation path | A full scan of one label with no predicate at all |
 
-`postings_for_label_matching` currently returns `PostingsBitmap`; it becomes
-`ValkeyResult<PostingsBitmap>`, and its callers in `predicate.rs` (`handle_regex_equal_match`,
-`handle_regex_not_equal_match`, `handle_contains`, `handle_not_contains`) propagate the error. The
-budget is shared across all matchers in the command, per audit §5.3, so adding matchers does not
-multiply the allowance.
+Each returns `ValkeyResult<PostingsBitmap>`; `predicate.rs` and the planner propagate.
+`inverse_postings_for_filter` becomes fallible too. The budget is shared across all matchers in
+the command, per audit §5.3, so adding matchers does not multiply the allowance — and a list of N
+prefixes is N charged scans.
+
+**Charges are batched, not per iteration.** One atomic `fetch_add` per label value would put a
+contended write in the hottest loop in the query engine, beside work as cheap as a `memcmp`. A
+`ScanCharge` helper keeps the count in a local and flushes every `CHECKPOINT_INTERVAL`, which is
+also where the deadline is checked; the partial batch is flushed at loop exit, without which every
+scan under 4096 values would be free. Detection is late by up to one interval, which is the
+amortization this section asks for.
+
+**The budget rides on `Terms`, not on each signature.** The scan loops are reached through a dozen
+predicate handlers; a budget threaded by hand is one a future handler forgets. `Terms` gains a
+`budget` field, set by `Postings::terms_with_budget` on the query path. `Postings::terms()` remains
+for non-query callers (the write path, duplicate detection, tests) and hands out a process-wide
+unlimited budget — safe precisely because nothing charged against it can trip.
+
+A deadline check also runs once at the planner's exit: a query made only of exact-equality matchers
+never enters a charged loop, so without it the timeout would be observed only by queries that were
+already being counted.
 
 Stats: record `scanned_values` on `QueryStats` here so 2.6 can expose it.
 
-Tests: a Rust test that builds an index with N distinct values for one label, sets the budget to N/2,
-and asserts that `=~".*zzz"` fails with the scan-budget error while `="exact"` (a direct lookup, never
-entering this loop) succeeds. Benchmark in `benches/` for the regex-no-prefix shape so the
-per-iteration overhead of the charge is measured, not assumed.
+Tests: as described, plus the converse that makes the point — the same `=~".*zzz"` query returns
+*nothing*, so no cap on matched series could ever have bounded it. Also: the shared-budget property
+(two scans that each fit do not both fit), prefix scans charged, partial-batch flush, warn mode,
+and an already-expired deadline. Note when writing the shared-budget test that the planner
+short-circuits as soon as an intersecting matcher comes back empty, so two *matchless* matchers
+never run the second scan.
+
+Benchmark in `benches/` for the regex-no-prefix shape so the per-iteration overhead of the charge
+is measured, not assumed. **Still outstanding** — the batching makes the overhead a division and a
+predictable branch per iteration, but that is an argument, not a measurement.
 
 ### 2.5 Sample budget enforced during materialization (closes F2)
 

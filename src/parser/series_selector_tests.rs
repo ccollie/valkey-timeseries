@@ -1018,4 +1018,40 @@ mod tests {
             .expect_err("!~ goes through the same gate as =~");
         assert!(matches!(err, crate::parser::ParseError::RegexTooLong(..)));
     }
+
+    /// A malformed selector must be an error, never a panic.
+    ///
+    /// The parser runs on the server's main thread inside a module command, so a panic there
+    /// aborts the whole process: `panic = "abort"` aside, unwinding across the C boundary is
+    /// undefined behaviour and the runtime reports "failed to initiate panic, error 5".
+    /// `TS.QUERYINDEX '{v=startswith("x")}'` — a plausible guess at how the `^=` operator is
+    /// spelled — did exactly that, from any unprivileged client.
+    #[test]
+    fn test_malformed_selectors_error_rather_than_panic() {
+        for selector in [
+            r#"{v=startswith("x")}"#,
+            r#"{v=contains("x")}"#,
+            r#"{a="b" c="d"}"#,
+            r#"{a="b" "c"}"#,
+            r#"{a="b"("#,
+            r#"{a="b"["#,
+            r#"{a="b":}"#,
+            r#"{a="b" or}"#,
+        ] {
+            let result = parse_series_selector(selector);
+            assert!(
+                result.is_err(),
+                "{selector} should be rejected, parsed as {:?}",
+                result.ok()
+            );
+        }
+    }
+
+    #[test]
+    fn test_starts_with_operator_is_spelled_caret_equals() {
+        // The counterpart to the test above: the operator the malformed input was reaching for
+        // does exist, and this is its spelling.
+        let parsed = parse_series_selector(r#"{v^="value-"}"#).expect("^= is valid");
+        assert_eq!(parsed.matcher_count(), 1);
+    }
 }
