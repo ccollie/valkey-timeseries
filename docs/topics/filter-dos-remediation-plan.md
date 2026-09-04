@@ -15,7 +15,7 @@ The audit's file references have drifted. Current locations for every choke poin
 | Concern | Current location |
 |---|---|
 | Selector boundedness (F1, done) | `SeriesSelector::is_bounded` in `src/labels/filters.rs`; enforced by `validate_selector_list` in `src/commands/command_parser.rs:889` |
-| Planner "seed with all postings" | `src/series/index/postings/planner.rs:64` (still unguarded, now dead on valid paths) |
+| Planner "seed with all postings" | `src/series/index/postings/planner.rs:64` — reachable on valid paths (an `Or` branch, or a sibling of a bounded selector), so the F1 backstop sits at `Terms::postings_for_selectors` instead; see §2.2 |
 | Label-value scan loop (F3) | `postings_for_label_matching` in `src/series/index/postings/terms.rs:176` |
 | Expensive matcher shapes | `handle_regex_equal_match` / `handle_regex_not_equal_match` / `handle_contains` / `handle_not_contains` in `src/series/index/postings/predicate.rs` |
 | Bitmap-to-guards choke point (F5, F6) | `series_by_selectors`, `series_keys_by_selectors`, `count_series_by_selectors`, `query_labels_distinct` in `src/series/index/querier.rs`; all funnel through `resolve_series_keys` then `collect_series_from_postings` / `collect_series_keys` / `count_series_from_postings` |
@@ -106,12 +106,22 @@ In `parse_series_selector_list` / `validate_selector_list` (`command_parser.rs`)
 - In `src/labels/regex.rs`'s shared `build()`, reject raw patterns longer than `ts-max-regex-length`
   before calling `RegexBuilder`. This runs before the existing `size_limit` and is the cheap first
   gate.
-- Add a defensive guard at `planner.rs:64`: if `has_subtracting_matchers && !has_intersecting_matchers`,
-  return an error instead of seeding with `all()`. The audit calls this dead code on current paths;
-  making it an error rather than a silent full scan means a future programmatic caller cannot reopen F1.
+- Add a defensive guard for the "seed with all postings" path. **As implemented, this is not at
+  `planner.rs:64`.** That branch is per *filter group*, and a negative-only group is legitimate on
+  live paths: as an `Or` branch, and as a sibling of a bounded selector in a conjunctive list
+  (`validate_selector_list` requires only that *one* selector in the list be bounded). Erroring
+  there rejects valid queries — five existing Rust tests pin exactly those shapes.
 
-Tests: parser tests for both caps; a planner test that builds a `SeriesSelector` directly (bypassing
-the parser) and asserts the error.
+  The guard therefore sits at `Terms::postings_for_selectors`, the whole-query entry point, and
+  applies the same rule the parser applies: reject a non-empty selector list with no bounded
+  selector anywhere in it. `get_cardinality_by_selectors` was rewired through
+  `postings_for_selectors` (it had a hand-rolled intersect loop) so there is one choke point
+  rather than two. `planner.rs:64` keeps the `all()` seed, with a comment recording why it is safe
+  at that granularity.
+
+Tests: parser tests for both caps; a planner test that builds a `SeriesSelector` directly
+(bypassing the parser) and asserts the error, plus its converse — that a negative-only group still
+plans when it is a branch or has a bounded sibling.
 
 ### 2.3 Matched-series cap at the querier choke point (closes F5, F7, most of F2 blast radius)
 

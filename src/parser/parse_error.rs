@@ -28,6 +28,10 @@ pub enum ParseError {
     General(String),
     #[error("Invalid regex: {0}")]
     InvalidRegex(String),
+    /// Pattern rejected on length alone, before compilation
+    /// (`ts-max-regex-length`). Carries `(length, limit)` in bytes.
+    #[error("Regex pattern too long: {0} bytes exceeds the {1}-byte limit")]
+    RegexTooLong(usize, usize),
     #[error("Empty series selector")]
     EmptySeriesSelector,
     /// A selector names its metric before the braces and again with a `__name__` matcher

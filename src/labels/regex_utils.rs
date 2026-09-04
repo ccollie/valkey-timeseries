@@ -50,6 +50,9 @@ static NOT_EQUAL_MATCHERS: LazyLock<PatternCache<PredicateMatch>> = LazyLock::ne
 /// The matcher for `=~ expr` (or `!~ expr` when `is_equal` is false), decomposed into a
 /// literal, prefix, list or contains match where the regex allows it.
 pub(crate) fn parse_regex_matcher(expr: &str, is_equal: bool) -> ParseResult<PredicateMatch> {
+    // Ahead of the cache: the limit is live configuration, so a pattern cached under a higher
+    // one must still be refused.
+    check_regex_length(expr)?;
     let cache = if is_equal {
         &EQUAL_MATCHERS
     } else {
@@ -105,6 +108,26 @@ fn regex_predicate(
     } else {
         PredicateMatch::RegexNotEqual(matcher)
     }
+}
+
+/// Rejects an over-long pattern before it reaches the regex engine (`ts-max-regex-length`).
+///
+/// This is the cheapest gate on the regex path: compilation cost grows with pattern length,
+/// and `RegexBuilder`'s `size_limit`/`dfa_size_limit` bound the *compiled* program, not the
+/// parse of the source pattern. Checking the raw length first means a megabyte of pattern
+/// never reaches `regex_syntax::parse` at all.
+///
+/// Length is measured in bytes on the pattern as written, before anchoring — the `^(?:...)$`
+/// wrapper the compile paths add is ours, not the caller's, and should not count against them.
+///
+/// Like the matcher-count cap, this is unconditional rather than governed by
+/// `ts-query-limit-mode`: the 1 KiB default is far above any hand-written matcher.
+fn check_regex_length(expr: &str) -> ParseResult<()> {
+    let limit = crate::config::max_regex_length();
+    if expr.len() > limit {
+        return Err(ParseError::RegexTooLong(expr.len(), limit));
+    }
+    Ok(())
 }
 
 fn decomposed_regex_to_predicate_match(

@@ -923,4 +923,99 @@ mod tests {
             assert_eq!(parsed.get_metric_name(), metric, "{input}");
         }
     }
+
+    // ---------------------------------------------------------------------------------
+    // Parse-time resource caps (docs/topics/filter-dos-remediation-plan.md §2.2).
+    //
+    // Both caps are unconditional: they are not governed by `ts-query-limit-mode`, because
+    // their defaults sit far above any hand-written query and there is no false-positive
+    // case to warn about first. The tests below run against those defaults rather than
+    // mutating the config atomics, which are process-global and shared with every other
+    // test in this binary.
+    // ---------------------------------------------------------------------------------
+
+    /// A selector carrying `count` distinct equality matchers, all bounded.
+    fn selector_with_matchers(count: usize) -> SeriesSelector {
+        let filters = (0..count)
+            .map(|i| LabelFilter::create(MatchOp::Equal, format!("l{i}"), "v").unwrap())
+            .collect::<Vec<_>>();
+        SeriesSelector::with_filters(filters)
+    }
+
+    #[test]
+    fn test_matcher_count_cap_rejects_above_limit() {
+        let limit = crate::config::max_filters_per_command();
+
+        validate_selector_list(&[selector_with_matchers(limit)])
+            .expect("exactly at the limit is accepted");
+
+        let err = validate_selector_list(&[selector_with_matchers(limit + 1)])
+            .expect_err("one matcher over the limit");
+        assert_eq!(err.to_string(), error_consts::TOO_MANY_FILTERS);
+    }
+
+    #[test]
+    fn test_matcher_count_cap_sums_across_the_selector_list() {
+        // The list is conjunctive and the planner evaluates every matcher in it, so the cap
+        // is on the command's total. Two selectors that each fit under the limit must still
+        // be rejected when their sum does not.
+        let limit = crate::config::max_filters_per_command();
+        let half = selector_with_matchers(limit / 2 + 1);
+
+        validate_selector_list(std::slice::from_ref(&half)).expect("one half fits");
+
+        let err =
+            validate_selector_list(&[half.clone(), half]).expect_err("two halves exceed the limit");
+        assert_eq!(err.to_string(), error_consts::TOO_MANY_FILTERS);
+    }
+
+    #[test]
+    fn test_matcher_count_cap_sums_or_branches() {
+        // Counting groups would let an `Or` of many wide branches slip past the cap. The planner walks every branch, so `matcher_count`
+        // sums them and the cap has to use it.
+        let limit = crate::config::max_filters_per_command();
+        let branch: FilterList = (0..limit)
+            .map(|i| LabelFilter::create(MatchOp::Equal, format!("l{i}"), "v").unwrap())
+            .collect::<Vec<_>>()
+            .into();
+        let selector = SeriesSelector::Or(vec![branch.clone(), branch]);
+
+        assert_eq!(selector.groups().len(), 2, "groups counts branches");
+        assert_eq!(
+            selector.matcher_count(),
+            limit * 2,
+            "matcher_count sums them"
+        );
+
+        let err = validate_selector_list(&[selector]).expect_err("two full branches");
+        assert_eq!(err.to_string(), error_consts::TOO_MANY_FILTERS);
+    }
+
+    #[test]
+    fn test_regex_length_cap_rejects_long_pattern() {
+        let limit = crate::config::max_regex_length();
+
+        let at_limit = "a".repeat(limit);
+        parse_series_selector(&format!(r#"{{host=~"{at_limit}"}}"#))
+            .expect("a pattern exactly at the limit compiles");
+
+        // One byte over. The cap is on the pattern as written, before the `^(?:...)$`
+        // anchoring the compile path adds, so `limit + 1` is the first rejected length.
+        let too_long = "a".repeat(limit + 1);
+        let err = parse_series_selector(&format!(r#"{{host=~"{too_long}"}}"#))
+            .expect_err("a pattern over the limit is rejected");
+        assert!(
+            matches!(err, crate::parser::ParseError::RegexTooLong(len, lim)
+                if len == limit + 1 && lim == limit),
+            "expected RegexTooLong, got {err}"
+        );
+    }
+
+    #[test]
+    fn test_regex_length_cap_applies_to_negative_matchers_too() {
+        let too_long = "a".repeat(crate::config::max_regex_length() + 1);
+        let err = parse_series_selector(&format!(r#"{{host!~"{too_long}"}}"#))
+            .expect_err("!~ goes through the same gate as =~");
+        assert!(matches!(err, crate::parser::ParseError::RegexTooLong(..)));
+    }
 }

@@ -265,6 +265,14 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-cluster-map-expiration-ms',
             'ts-outliers-max-samples',
             'ts-index-persist',
+            # Query resource limits (docs/topics/filter-dos-remediation-plan.md §2.1).
+            'ts-max-matched-series',
+            'ts-max-query-samples',
+            'ts-query-scan-budget',
+            'ts-query-timeout-ms',
+            'ts-max-filters-per-command',
+            'ts-max-regex-length',
+            'ts-query-limit-mode',
             'debug-mode',
         ]
 

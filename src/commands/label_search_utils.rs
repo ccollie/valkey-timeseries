@@ -14,6 +14,7 @@ use crate::common::threads::GilSource;
 use crate::common::{SortDir, search_expr};
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, is_clustered};
+use crate::parser::ParseError;
 use crate::parser::series_selector::parse_series_selector;
 
 use crate::commands::label_search_cursor::{CURSOR_OTHER_NODE, cursor_argument, decode_cursor};
@@ -179,8 +180,15 @@ pub(super) fn check_search_limit(limit: u64) -> ValkeyResult<usize> {
 }
 
 /// One `FILTER` selector.
+///
+/// A malformed selector is reported as MISSING_FILTER here for RTS compatibility, but the
+/// length cap keeps its own message: it names the config knob, and hiding it behind "missing
+/// filter" would be misleading.
 pub(super) fn parse_filter_selector(text: &str) -> ValkeyResult<SeriesSelector> {
-    parse_series_selector(text).map_err(|_| ValkeyError::Str(error_consts::MISSING_FILTER))
+    parse_series_selector(text).map_err(|e| match e {
+        ParseError::RegexTooLong(..) => ValkeyError::Str(error_consts::REGEX_PATTERN_TOO_LONG),
+        _ => ValkeyError::Str(error_consts::MISSING_FILTER),
+    })
 }
 
 /// Sets the `SEARCH` expression of `parsed`. An empty expression is no search, as in

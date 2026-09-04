@@ -852,6 +852,15 @@ impl SeriesSelector {
         }
     }
 
+    /// Total number of `LabelFilter`s this selector will evaluate.
+    ///
+    /// Distinct from the number of [`groups`](Self::groups). The parse-time cap
+    /// (`ts-max-filters-per-command`) bounds planner work, and an `Or` plans every branch, so
+    /// the branches' matchers have to be summed rather than counted as one apiece.
+    pub fn matcher_count(&self) -> usize {
+        self.groups().map(|group| group.len()).sum()
+    }
+
     /// True if this selector on its own restricts the search to a bounded set of series,
     /// rather than requiring a full keyspace scan.
     ///

@@ -10,10 +10,11 @@
 use super::label_groups::{MemberTests, Planned, Step, member_tests, plan, value_source};
 use super::terms::{Terms, ValueSource, union_cow};
 use super::{EMPTY_BITMAP, Postings, PostingsBitmap};
+use crate::error_consts::UNBOUNDED_SELECTOR;
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use valkey_module::ValkeyResult;
+use valkey_module::{ValkeyError, ValkeyResult};
 
 impl<'a> Terms<'a> {
     /// `postings_for_label_filters` assembles a single postings iterator against the index
@@ -151,7 +152,11 @@ impl<'a> Terms<'a> {
         }
 
         let base = match its.len() {
-            // No intersecting filter: subtract from every series.
+            // No intersecting filter: subtract from every series. Only safe because this group is
+            // not necessarily the whole query: a negative-only group is legal as an `Or` branch
+            // or as a sibling of a bounded selector, and its result is intersected or unioned
+            // afterwards. The whole-query boundedness rule that finding F1 is about is enforced
+            // one level up, in `postings_for_selectors`.
             0 => Cow::Borrowed(self.all()),
             // a single intersecting set stays borrowed if nothing is subtracted from it
             1 => its
@@ -196,10 +201,24 @@ impl<'a> Terms<'a> {
         }
     }
 
+    /// The postings matching every selector in `selectors` (AND-ed together).
+    ///
+    /// This is the whole-query entry point, and therefore where the boundedness rule of finding
+    /// F1 is enforced: a selector list with nothing positive in it anywhere would be answered by
+    /// seeding from the entire keyspace, at a cost unrelated to the size of the result.
+    ///
+    /// `validate_selector_list` already rejects that at parse time for every command, so the
+    /// check here is a backstop, not the primary gate. It stays because the rule is a property
+    /// of the *index query*, not of argument syntax: a caller that assembles a `SeriesSelector`
+    /// programmatically — fanout decoding a peer's request, a future command, a test — bypasses
+    /// the parser entirely and would otherwise silently reopen F1.
     pub(super) fn postings_for_selectors(
         self,
         selectors: &[SeriesSelector],
     ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
+        if !selectors.is_empty() && !selectors.iter().any(SeriesSelector::is_bounded) {
+            return Err(ValkeyError::Str(UNBOUNDED_SELECTOR));
+        }
         match selectors {
             [] => Ok(Cow::Borrowed(&*EMPTY_BITMAP)),
             [selector] => {
@@ -914,5 +933,59 @@ mod tests {
                 .unwrap();
             assert_eq!(got.iter().collect::<Vec<_>>(), want_even_low);
         }
+    }
+
+    #[test]
+    fn test_postings_for_selectors_rejects_a_wholly_unbounded_list() {
+        // The parser rejects this shape before the planner ever sees it; the backstop exists
+        // for callers that build selectors programmatically. Exercise it the way such a
+        // caller would — by handing the planner a list with nothing positive in it.
+        let mut postings = Postings::default();
+        postings.add_posting_for_label_value(1, "instance", "server-1");
+        postings.add_posting_for_label_value(2, "instance", "client-1");
+
+        let negative = SeriesSelector::with_filters(vec![LabelFilter {
+            label: "instance".to_string(),
+            matcher: PredicateMatch::NotEqual(PredicateValue::String("server-1".to_string())),
+        }]);
+
+        let err = postings
+            .postings_for_selectors(std::slice::from_ref(&negative))
+            .expect_err("a negative-only selector list would seed from the whole keyspace");
+        assert_eq!(err.to_string(), UNBOUNDED_SELECTOR);
+
+        // One bounded sibling anywhere in the list is enough: the unbounded selector is then
+        // intersected against a bounded set, which is the shape the parser already allows.
+        let bounded = SeriesSelector::with_filters(vec![LabelFilter {
+            label: "instance".to_string(),
+            matcher: PredicateMatch::Equal(PredicateValue::String("client-1".to_string())),
+        }]);
+        let result = postings
+            .postings_for_selectors(&[negative, bounded])
+            .expect("a bounded sibling makes the list bounded");
+        assert_eq!(result.cardinality(), 1);
+        assert!(result.contains(2));
+    }
+
+    #[test]
+    fn test_negative_only_group_still_plans_as_an_or_branch() {
+        // `Or` branches are unioned, so a negative-only *branch* is legal as long as every
+        // branch is bounded... which it is not here — but the branch still has to plan rather
+        // than error, because the guard is a property of the whole list, not of a group. This
+        // pins that the per-group `all()` seed survives the F1 backstop.
+        let mut postings = Postings::default();
+        postings.add_posting_for_label_value(1, "instance", "server-1");
+        postings.add_posting_for_label_value(2, "instance", "client-1");
+
+        let filters = vec![LabelFilter {
+            label: "instance".to_string(),
+            matcher: PredicateMatch::NotEqual(PredicateValue::String("server-1".to_string())),
+        }];
+        let result = postings
+            .terms()
+            .postings_for_label_filters(&filters)
+            .expect("a group with nothing to intersect seeds from all postings");
+        assert_eq!(result.cardinality(), 1);
+        assert!(result.contains(2));
     }
 }

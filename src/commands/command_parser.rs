@@ -5,7 +5,7 @@ use crate::common::rounding::{
     MAX_DECIMAL_DIGITS, MAX_SIGNIFICANT_DIGITS, MIN_SIGNIFICANT_DIGITS, RoundingStrategy,
 };
 use crate::common::time::current_time_millis;
-use crate::config::is_strict_rts_compat;
+use crate::config::{is_strict_rts_compat, max_filters_per_command};
 use crate::error_consts;
 use crate::join::{AsOfJoinOptions, AsOfJoinStrategy, JoinOptions, JoinReducer, JoinType};
 use crate::labels::filters::SeriesSelector;
@@ -774,10 +774,46 @@ pub(crate) fn parse_ignore_options(args: &mut CommandArgIterator) -> ValkeyResul
 /// lists), so a more descriptive message would be a gratuitous error-text divergence for a
 /// client migrating from RedisTimeSeries. It is also what the empty-list check below reports.
 pub fn validate_selector_list(selectors: &[SeriesSelector]) -> ValkeyResult<()> {
+    check_filter_count(selectors)?;
     if selectors.iter().any(SeriesSelector::is_bounded) {
         Ok(())
     } else {
         Err(ValkeyError::Str(error_consts::MISSING_FILTER))
+    }
+}
+
+/// Caps the number of `LabelFilter`s a single command may carry (`ts-max-filters-per-command`).
+///
+/// The planner evaluates every matcher against the index, so matcher count is a direct
+/// multiplier on planning work — and unlike the budgets in `QueryBudget`, it is knowable
+/// before any index page is touched. This is therefore an unconditional reject, not governed
+/// by `ts-query-limit-mode`: there is no realistic query that needs hundreds of matchers, so
+/// the cap has no false-positive case to warn about first.
+///
+/// Counting is across the whole list, not per selector, because the list is conjunctive and
+/// the cost is the sum. `Or` branches are summed too — see [`SeriesSelector::matcher_count`].
+fn check_filter_count(selectors: &[SeriesSelector]) -> ValkeyResult<()> {
+    let limit = max_filters_per_command();
+    let mut total = 0usize;
+    for selector in selectors {
+        total += selector.matcher_count();
+        // Bail on the first overrun rather than summing a pathological list to completion.
+        if total > limit {
+            return Err(ValkeyError::Str(error_consts::TOO_MANY_FILTERS));
+        }
+    }
+    Ok(())
+}
+
+/// Converts a selector `ParseError` into the client-visible error.
+///
+/// Everything but the length cap keeps the parser's own diagnostic, which several tests pin
+/// verbatim (see `parse_metadata_command_args`). `RegexTooLong` is remapped because it is a
+/// resource limit, not a syntax problem: the operator needs to see the config knob's name.
+fn selector_parse_error(err: ParseError) -> ValkeyError {
+    match err {
+        ParseError::RegexTooLong(..) => ValkeyError::Str(error_consts::REGEX_PATTERN_TOO_LONG),
+        other => ValkeyError::from(other),
     }
 }
 
@@ -799,7 +835,7 @@ pub fn parse_series_selector_list(
             return Err(ValkeyError::Str(error_consts::INVALID_SERIES_SELECTOR));
         }
 
-        matchers.push(parse_series_selector(arg)?);
+        matchers.push(parse_series_selector(arg).map_err(selector_parse_error)?);
     }
 
     if matchers.is_empty() {
@@ -1195,7 +1231,7 @@ fn parse_selectors_until_scope(args: &mut CommandArgIterator) -> ValkeyResult<Ve
         if peek_token(args).is_some_and(|token| SCOPE_TOKENS.contains(&token)) {
             break;
         }
-        matchers.push(parse_series_selector(args.next_str()?)?);
+        matchers.push(parse_series_selector(args.next_str()?).map_err(selector_parse_error)?);
     }
     Ok(matchers)
 }
