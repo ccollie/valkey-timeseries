@@ -14,6 +14,7 @@ use crate::fanout::FanoutContext;
 use crate::series::index::{
     SeriesCursor, SeriesSelection, plan_if_cheap, read_db_index, series_read_exceeds_inline_budget,
 };
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MetaDateRangeFilter;
 use std::sync::atomic::{AtomicBool, Ordering};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyValue};
@@ -120,15 +121,19 @@ pub(crate) enum SeriesReadPlacement {
 /// budget goes to the lane unless [`can_read_on_analysis_lane`] says no, and is then read
 /// inline.
 ///
+/// The plan is charged to `budget`, which the caller hands on to the read so that a limit
+/// covers the whole command, whichever thread runs it.
+///
 /// A plan fixes which series the read visits: series created after it are not read, and
 /// series deleted before their batch are skipped.
 pub(crate) fn schedule_series_read(
     ctx: &Context,
     selection: SeriesSelection<'_>,
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<SeriesReadPlacement> {
     let db = get_current_db(ctx);
-    let plan = plan_if_cheap(db, selection, range)?;
+    let plan = plan_if_cheap(db, selection, range, budget)?;
     if series_read_exceeds_inline_budget(&read_db_index(db), plan.as_ref())
         && can_read_on_analysis_lane(ctx)
     {

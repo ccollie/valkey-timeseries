@@ -34,6 +34,7 @@ use crate::common::threads::GilSource;
 use crate::common::threads::{IterIntoParRayon, request_par_threads};
 use crate::error_consts;
 use crate::labels::filters::SeriesSelector;
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MetaDateRangeFilter;
 use crate::series::{SeriesGuard, SeriesRef, TimeSeries, try_get_timeseries_as};
 use blart::AsBytes;
@@ -80,6 +81,7 @@ fn resolve_series_keys<F, T>(
     ctx: &Context,
     selectors: &[SeriesSelector],
     stale: &mut StaleIds,
+    budget: &QueryBudget,
     mut f: F,
 ) -> ValkeyResult<Vec<T>>
 where
@@ -89,7 +91,9 @@ where
 
     let series_refs = {
         let postings = index.get_postings();
-        postings.postings_for_selectors(selectors)?.into_owned()
+        postings
+            .postings_for_selectors(selectors, budget)?
+            .into_owned()
     };
 
     let mut resolved = Vec::with_capacity(series_refs.cardinality() as usize);
@@ -126,13 +130,14 @@ pub fn series_by_selectors<'a>(
     ctx: &'a Context,
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<(SeriesGuard<'a>, ValkeyString)>> {
     if selectors.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut stale = StaleIds::new();
-    let resolved = resolve_series_keys(ctx, selectors, &mut stale, |id, key| (id, key))?;
+    let resolved = resolve_series_keys(ctx, selectors, &mut stale, budget, |id, key| (id, key))?;
 
     let result = collect_series_from_postings(ctx, resolved, range, &mut stale);
     mark_stale(ctx, &stale);
@@ -158,8 +163,9 @@ pub fn query_labels_distinct<S: GilSource + ?Sized>(
     src: &S,
     selectors: &[SeriesSelector],
     label: Option<&str>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<BTreeSet<String>> {
-    query_labels_distinct_planned(src, None, selectors, label)
+    query_labels_distinct_planned(src, None, selectors, label, budget)
 }
 
 /// The series `TS.QUERYLABELS` reads for `selectors`: every indexed series when there are
@@ -180,8 +186,9 @@ pub fn query_labels_distinct_planned<S: GilSource + ?Sized>(
     plan: Option<SeriesCursor>,
     selectors: &[SeriesSelector],
     label: Option<&str>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<BTreeSet<String>> {
-    let replan = || SeriesCursor::plan(src.db(), query_labels_selection(selectors), None);
+    let replan = || SeriesCursor::plan(src.db(), query_labels_selection(selectors), None, budget);
     read_planned(plan, replan, |cursor| {
         let mut result: BTreeSet<String> = BTreeSet::new();
         // TS.QUERYLABELS contract: series the caller may not read are skipped, not an error
@@ -226,8 +233,9 @@ pub fn series_keys_by_selectors<S: GilSource + ?Sized>(
     src: &S,
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<KeyList> {
-    series_keys_by_selectors_planned(src, None, selectors, range)
+    series_keys_by_selectors_planned(src, None, selectors, range, budget)
 }
 
 /// [`series_keys_by_selectors`] over `plan` when the caller planned already
@@ -240,8 +248,16 @@ pub fn series_keys_by_selectors_planned<S: GilSource + ?Sized>(
     plan: Option<SeriesCursor>,
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<KeyList> {
-    let replan = || SeriesCursor::plan(src.db(), SeriesSelection::Matching(selectors), range);
+    let replan = || {
+        SeriesCursor::plan(
+            src.db(),
+            SeriesSelection::Matching(selectors),
+            range,
+            budget,
+        )
+    };
     read_planned(plan, replan, |cursor| {
         if !cursor.has_date_range() {
             return collect_indexed_keys(src, cursor, DEFAULT_SERIES_BATCH_SIZE);
@@ -269,8 +285,9 @@ pub fn count_series_by_selectors<S: GilSource + ?Sized>(
     src: &S,
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<usize> {
-    count_series_by_selectors_planned(src, None, selectors, range)
+    count_series_by_selectors_planned(src, None, selectors, range, budget)
 }
 
 /// [`count_series_by_selectors`] over `plan` when the caller planned already, to size the read
@@ -281,8 +298,16 @@ pub fn count_series_by_selectors_planned<S: GilSource + ?Sized>(
     plan: Option<SeriesCursor>,
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<usize> {
-    let replan = || SeriesCursor::plan(src.db(), SeriesSelection::Matching(selectors), range);
+    let replan = || {
+        SeriesCursor::plan(
+            src.db(),
+            SeriesSelection::Matching(selectors),
+            range,
+            budget,
+        )
+    };
     read_planned(plan, replan, |cursor| {
         let mut count = 0;
         for_each_planned_series(
@@ -435,6 +460,7 @@ pub fn count_matched_series<S: GilSource + ?Sized>(
     src: &S,
     date_range: Option<MetaDateRangeFilter>,
     matchers: &[SeriesSelector],
+    budget: &QueryBudget,
 ) -> ValkeyResult<usize> {
     let count = match (date_range, matchers.is_empty()) {
         (None, true) => {
@@ -456,9 +482,9 @@ pub fn count_matched_series<S: GilSource + ?Sized>(
             // if we don't have a date range, we can simply count postings...
             let ctx = src.lock()?;
             let index = read_timeseries_index(&ctx);
-            index.get_cardinality_by_selectors(matchers)?
+            index.get_cardinality_by_selectors(matchers, budget)?
         }
-        (Some(range), false) => count_series_by_selectors(src, matchers, Some(range))?,
+        (Some(range), false) => count_series_by_selectors(src, matchers, Some(range), budget)?,
         _ => {
             // if we don't have a date range, we need at least one matcher, otherwise we
             // end up scanning the entire index

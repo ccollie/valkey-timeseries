@@ -21,6 +21,7 @@ use crate::iterators::{
 use crate::labels::Label;
 use crate::series::chunks::{TimeSeriesChunk, UncompressedChunk, samples_to_chunk_lossless};
 use crate::series::index::series_by_selectors;
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::{
     MRangeOptions, MRangeSeriesResult, RangeGroupingOptions, RangeOptions, SeriesResultData,
 };
@@ -217,7 +218,8 @@ pub(crate) fn process_mrange_group_partials(
 
     let (grouping, reducer) = group_partial_reducer(&options)?;
 
-    let series_guards = series_by_selectors(ctx, &options.filters, None)?;
+    let budget = QueryBudget::from_config();
+    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
 
     let mut series_metas: Vec<MRangeSeriesMeta> = series_guards
         .iter()
@@ -391,7 +393,8 @@ pub(crate) fn process_mrange_query(
     // fails closed if the filter matches any series the caller cannot read.
     // (An all-keys gate here would wrongly reject users who only have access to
     // the keys they actually match, and is inconsistent with TS.MGET.)
-    let series_guards = series_by_selectors(ctx, &options.filters, None)?;
+    let budget = QueryBudget::from_config();
+    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
 
     let series_metas: Vec<MRangeSeriesMeta> = series_guards
         .iter()
@@ -1459,7 +1462,8 @@ pub(crate) fn local_mrange_query<R>(
     if options.filters.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
-    let series_guards = series_by_selectors(ctx, &options.filters, None)?;
+    let budget = QueryBudget::from_config();
+    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
     let slot = if contended || estimated_defer_work(&series_guards, options) >= DEFER_MIN_WORK {
         reserve()
     } else {
@@ -1597,7 +1601,8 @@ pub(crate) fn snapshot_shard_mrange(
     if options.filters.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
-    let series_guards = series_by_selectors(ctx, &options.filters, None)?;
+    let budget = QueryBudget::from_config();
+    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
     // Under GROUPBY the coordinator labels a group from its key, reducer and sources only;
     // a member's own labels would be copied under the lock just to be dropped.
     if options.grouping.is_some() && (options.with_labels || !options.selected_labels.is_empty()) {

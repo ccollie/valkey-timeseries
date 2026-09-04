@@ -9,6 +9,7 @@ use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
 use crate::series::index::{LabelTotals, PAIR_SKETCH_LG_K, read_db_index};
+use crate::series::query_budget::QueryBudget;
 use ahash::AHashSet;
 use datasketches::cpc::{CpcSketch, CpcUnion, CpcWrapper};
 use valkey_module::{Context, Status, ValkeyResult};
@@ -140,7 +141,9 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
                 ..Default::default()
             });
         }
-        let totals = index.label_totals_by_selectors(&matchers, true, &|| ctx.expired())?;
+        let budget = QueryBudget::from_config();
+        let totals =
+            index.label_totals_by_selectors(&matchers, true, &budget, &|| ctx.expired())?;
         Ok(totals.into())
     }
 

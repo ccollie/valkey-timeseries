@@ -19,6 +19,7 @@ use crate::labels::SeriesLabel;
 use crate::labels::filters::LabelFilter;
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::{EMPTY_INDEX, IndexKey};
+use crate::series::query_budget::QueryBudget;
 use crate::series::{SeriesRef, TimeSeries};
 use std::ops::{Bound, Deref, DerefMut};
 use std::sync::LazyLock;
@@ -294,6 +295,7 @@ impl TimeSeriesIndex {
         ctx: &Context,
         filters: &[SeriesSelector],
         acl_permissions: Option<AclPermissions>,
+        budget: &QueryBudget,
     ) -> ValkeyResult<Vec<ValkeyString>> {
         let mut keys: Vec<ValkeyString> = Vec::new();
         let mut dangling_ids: Vec<SeriesRef> = Vec::new();
@@ -317,7 +319,7 @@ impl TimeSeriesIndex {
         {
             let postings = read_lock(&self.inner);
 
-            let ids = postings.postings_for_selectors(filters)?;
+            let ids = postings.postings_for_selectors(filters, budget)?;
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -366,9 +368,12 @@ impl TimeSeriesIndex {
     pub fn get_cardinality_by_selectors(
         &self,
         selectors: &[SeriesSelector],
+        budget: &QueryBudget,
     ) -> ValkeyResult<usize> {
         let inner = read_lock(&self.inner);
-        Ok(inner.postings_for_selectors(selectors)?.cardinality() as usize)
+        Ok(inner
+            .postings_for_selectors(selectors, budget)?
+            .cardinality() as usize)
     }
 
     /// The series matching every one of `selectors` (AND-ed together), or `None` when `selectors`
@@ -379,12 +384,17 @@ impl TimeSeriesIndex {
     fn matching_postings(
         &self,
         selectors: &[SeriesSelector],
+        budget: &QueryBudget,
     ) -> ValkeyResult<Option<PostingsBitmap>> {
         if selectors.is_empty() {
             return Ok(None);
         }
         let inner = read_lock(&self.inner);
-        Ok(Some(inner.postings_for_selectors(selectors)?.into_owned()))
+        Ok(Some(
+            inner
+                .postings_for_selectors(selectors, budget)?
+                .into_owned(),
+        ))
     }
 
     /// Every label-value pair the series matching `selectors` carry, with how many of them carry
@@ -397,10 +407,11 @@ impl TimeSeriesIndex {
     pub fn label_census_by_selectors(
         &self,
         selectors: &[SeriesSelector],
+        budget: &QueryBudget,
         expired: &dyn Fn() -> bool,
     ) -> ValkeyResult<LabelCensus> {
         self.read_without_swap(|| {
-            let matching = self.matching_postings(selectors)?;
+            let matching = self.matching_postings(selectors, budget)?;
             self.collect_census(matching.as_ref(), expired)
         })
     }
@@ -413,11 +424,12 @@ impl TimeSeriesIndex {
         &self,
         selectors: &[SeriesSelector],
         with_sketch: bool,
+        budget: &QueryBudget,
         expired: &dyn Fn() -> bool,
     ) -> ValkeyResult<LabelTotals> {
         // A retry after SWAPDB starts a fresh sketch: `collect_totals` builds it per attempt.
         self.read_without_swap(|| {
-            let matching = self.matching_postings(selectors)?;
+            let matching = self.matching_postings(selectors, budget)?;
             self.collect_totals(matching.as_ref(), with_sketch, expired)
         })
     }
@@ -488,9 +500,10 @@ impl TimeSeriesIndex {
         selectors: &[SeriesSelector],
         label: Option<&str>,
         limit: usize,
+        budget: &QueryBudget,
     ) -> ValkeyResult<PostingsStats> {
         self.read_without_swap(|| {
-            let matching = self.matching_postings(selectors)?;
+            let matching = self.matching_postings(selectors, budget)?;
             self.collect_stats(matching.as_ref(), label, limit)
         })
     }
@@ -1014,7 +1027,7 @@ mod tests {
                 .into_iter()
                 .collect();
             let stats = index
-                .stats_by_selectors(&selectors, Some("host"), 10)
+                .stats_by_selectors(&selectors, Some("host"), 10, &QueryBudget::unlimited())
                 .unwrap();
             assert_eq!(
                 (
@@ -1025,14 +1038,18 @@ mod tests {
                 expected
             );
             let census = index
-                .label_census_by_selectors(&selectors, &|| false)
+                .label_census_by_selectors(&selectors, &QueryBudget::unlimited(), &|| false)
                 .unwrap();
             let pairs: usize = census.labels.iter().map(|label| label.values.len()).sum();
             assert_eq!((census.series_count, census.labels.len(), pairs), expected);
         }
 
         let census = index
-            .label_census_by_selectors(&[SeriesSelector::parse("scope=yes").unwrap()], &|| false)
+            .label_census_by_selectors(
+                &[SeriesSelector::parse("scope=yes").unwrap()],
+                &QueryBudget::unlimited(),
+                &|| false,
+            )
             .unwrap();
         let census: Vec<_> = census
             .labels
@@ -1160,12 +1177,16 @@ mod tests {
         };
         let gave_up = |err: ValkeyError| matches!(err, ValkeyError::Str(msg) if msg == error_consts::FANOUT_REQUESTER_GAVE_UP);
 
-        let err = index.label_census_by_selectors(&[], &expired).err();
+        let err = index
+            .label_census_by_selectors(&[], &QueryBudget::unlimited(), &expired)
+            .err();
         assert!(err.is_some_and(gave_up), "census was not abandoned");
         assert_eq!(asked.get(), 1, "census read past its first batch");
 
         asked.set(0);
-        let err = index.label_totals_by_selectors(&[], true, &expired).err();
+        let err = index
+            .label_totals_by_selectors(&[], true, &QueryBudget::unlimited(), &expired)
+            .err();
         assert!(err.is_some_and(gave_up), "totals were not abandoned");
         assert_eq!(asked.get(), 1, "totals read past their first batch");
     }
@@ -1174,7 +1195,9 @@ mod tests {
     #[test]
     fn census_lists_each_name_once_across_batches() {
         let (index, expected) = label_name_fixture();
-        let census = index.label_census_by_selectors(&[], &|| false).unwrap();
+        let census = index
+            .label_census_by_selectors(&[], &QueryBudget::unlimited(), &|| false)
+            .unwrap();
         assert_eq!(census.series_count, 1200);
 
         let mut names = AHashMap::new();
@@ -1228,7 +1251,12 @@ mod tests {
         assert_eq!(missing.series_count_by_focus_label_value, Some(Vec::new()));
 
         let none_matched = index
-            .stats_by_selectors(&[SeriesSelector::parse("ab=nope").unwrap()], None, 10)
+            .stats_by_selectors(
+                &[SeriesSelector::parse("ab=nope").unwrap()],
+                None,
+                10,
+                &QueryBudget::unlimited(),
+            )
             .unwrap();
         assert!(none_matched.series_count_by_focus_label_value.is_none());
         assert_eq!(none_matched.series_count, 0);

@@ -26,6 +26,7 @@ use crate::common::threads::GilSource;
 use crate::error::{TsdbError, TsdbResult};
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::key_buffer::KeyBuffer;
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MetaDateRangeFilter;
 use ahash::AHashMap;
 use std::cmp::Ordering;
@@ -141,10 +142,11 @@ impl SelectHints {
     fn read_planned<T>(
         mut self,
         db: i32,
+        budget: &QueryBudget,
         read: impl FnMut(SeriesCursor) -> ValkeyResult<T>,
     ) -> ValkeyResult<T> {
         let planned = self.planned.take();
-        let replan = || SeriesCursor::plan(db, self.selection(), self.date_range);
+        let replan = || SeriesCursor::plan(db, self.selection(), self.date_range, budget);
         read_planned(planned, replan, read)
     }
 }
@@ -411,6 +413,7 @@ pub trait LabelQuerier {
         src: &S,
         select_hints: Option<SelectHints>,
         search_hints: Option<&SearchHints>,
+        budget: &QueryBudget,
     ) -> TsdbResult<LabelQueryResult>;
 
     /// Returns a list of label values for the given label name, matching the given hints.
@@ -420,6 +423,7 @@ pub trait LabelQuerier {
         name: &str,
         select_hints: Option<SelectHints>,
         search_hints: Option<&SearchHints>,
+        budget: &QueryBudget,
     ) -> TsdbResult<LabelQueryResult>;
 
     /// Returns a list of metric names (`__name__` values) matching the given hints.
@@ -428,6 +432,7 @@ pub trait LabelQuerier {
         src: &S,
         select_hints: Option<SelectHints>,
         search_hints: Option<&SearchHints>,
+        budget: &QueryBudget,
     ) -> TsdbResult<LabelQueryResult>;
 }
 
@@ -1489,6 +1494,7 @@ fn collect_label_names<S: GilSource + ?Sized>(
     src: &S,
     select_hints: Option<SelectHints>,
     hints: &SearchHints,
+    budget: &QueryBudget,
 ) -> TsdbResult<LabelQueryResult> {
     if can_use_unscoped_scan(select_hints.as_ref()) {
         // The index alone answers this: no series is opened, so no module lock is taken.
@@ -1503,12 +1509,12 @@ fn collect_label_names<S: GilSource + ?Sized>(
     // the read. A name's cardinality counts the selected series, as a value's does, so that
     // the counts of a cluster's shards add up to the selection's.
     //
-    // Still unbounded: every matched series is scanned, `counts` holds every distinct name in
-    // the match, and on the main thread (`&Context`) the whole scan is one lock hold. The
+    // The number of matched series is bounded by `ts-max-matched-series`, charged when the read
+    // is planned. Within that, `counts` holds every distinct name in the match, and on the main thread (`&Context`) the whole scan is one lock hold. The
     // batched reader bounds only a fan-out share's lock holds, not the scan or the set.
     let counts = select_hints
         .unwrap_or_default()
-        .read_planned(src.db(), |cursor| {
+        .read_planned(src.db(), budget, |cursor| {
             let mut counts: AHashMap<String, usize> =
                 AHashMap::with_capacity(INITIAL_RESULT_CAPACITY);
             for_each_planned_series(src, cursor, DEFAULT_SERIES_BATCH_SIZE, |_ctx, ts, _key| {
@@ -1556,6 +1562,7 @@ fn collect_label_values<S: GilSource + ?Sized>(
     label_name: &str,
     select_hints: Option<SelectHints>,
     search_hints: &SearchHints,
+    budget: &QueryBudget,
 ) -> TsdbResult<LabelQueryResult> {
     if label_name.is_empty() {
         return Ok(LabelQueryResult::default());
@@ -1577,11 +1584,11 @@ fn collect_label_values<S: GilSource + ?Sized>(
     // Under the lock, only each distinct value and how many matched series carry it are
     // copied out. The filter then runs once per distinct value, after the read.
     //
-    // Still unbounded, as in `collect_label_names`: `counts` holds every distinct value in
+    // Bounded by `ts-max-matched-series` alone, as in `collect_label_names`: `counts` holds every distinct value in
     // the match, and a main-thread scan is one lock hold.
     let counts = select_hints
         .unwrap_or_default()
-        .read_planned(src.db(), |cursor| {
+        .read_planned(src.db(), budget, |cursor| {
             let mut counts: AHashMap<String, usize> =
                 AHashMap::with_capacity(INITIAL_RESULT_CAPACITY);
             for_each_planned_series(src, cursor, DEFAULT_SERIES_BATCH_SIZE, |_ctx, ts, _key| {
@@ -1619,11 +1626,12 @@ impl LabelQuerier for DefaultLabelQuerier {
         src: &S,
         select_hints: Option<SelectHints>,
         search_hints: Option<&SearchHints>,
+        budget: &QueryBudget,
     ) -> TsdbResult<LabelQueryResult> {
         check_label_query_permissions(src)?;
         let default_hints = SearchHints::default();
         let hints = search_hints.unwrap_or(&default_hints);
-        collect_label_names(src, select_hints, hints)
+        collect_label_names(src, select_hints, hints, budget)
     }
 
     fn get_label_values<S: GilSource + ?Sized>(
@@ -1632,11 +1640,12 @@ impl LabelQuerier for DefaultLabelQuerier {
         name: &str,
         select_hints: Option<SelectHints>,
         search_hints: Option<&SearchHints>,
+        budget: &QueryBudget,
     ) -> TsdbResult<LabelQueryResult> {
         check_label_query_permissions(src)?;
         let default_hints = SearchHints::default();
         let hints = search_hints.unwrap_or(&default_hints);
-        collect_label_values(src, name, select_hints, hints)
+        collect_label_values(src, name, select_hints, hints, budget)
     }
 
     fn get_metric_names<S: GilSource + ?Sized>(
@@ -1644,11 +1653,12 @@ impl LabelQuerier for DefaultLabelQuerier {
         src: &S,
         select_hints: Option<SelectHints>,
         search_hints: Option<&SearchHints>,
+        budget: &QueryBudget,
     ) -> TsdbResult<LabelQueryResult> {
         check_label_query_permissions(src)?;
         let default_hints = SearchHints::default();
         let hints = search_hints.unwrap_or(&default_hints);
-        collect_label_values(src, METRIC_NAME_LABEL, select_hints, hints)
+        collect_label_values(src, METRIC_NAME_LABEL, select_hints, hints, budget)
     }
 }
 
@@ -3168,13 +3178,23 @@ mod tests {
         assert!(!hints().is_empty());
         assert!(matches!(hints().selection(), super::SeriesSelection::All));
 
-        let planned = hints().read_planned(DB, |cursor| Ok(cursor.remaining()));
+        let planned = hints().read_planned(DB, &super::QueryBudget::unlimited(), |cursor| {
+            Ok(cursor.remaining())
+        });
         assert_eq!(planned.unwrap(), 3);
 
-        let plan = super::SeriesCursor::plan(DB, hints().selection(), range).unwrap();
-        let reused = hints()
-            .with_plan(Some(plan))
-            .read_planned(DB, |cursor| Ok(cursor.remaining()));
+        let plan = super::SeriesCursor::plan(
+            DB,
+            hints().selection(),
+            range,
+            &super::QueryBudget::unlimited(),
+        )
+        .unwrap();
+        let reused = hints().with_plan(Some(plan)).read_planned(
+            DB,
+            &super::QueryBudget::unlimited(),
+            |cursor| Ok(cursor.remaining()),
+        );
         assert_eq!(reused.unwrap(), 3);
         clear_timeseries_index(DB);
     }

@@ -184,3 +184,162 @@ class TestQueryLimits(ValkeyTimeSeriesTestCaseBase):
                 )
         finally:
             self.set_config("ts-max-filters-per-command", 32)
+
+
+class TestMatchedSeriesCap(ValkeyTimeSeriesTestCaseBase):
+    """`ts-max-matched-series` — §2.3 of the remediation plan.
+
+    Charged inside `postings_for_selectors`, on the posting bitmap's cardinality, before any
+    series key is opened. That placement is what makes it a *pre*-flight cap rather than an
+    accounting of damage already done.
+    """
+
+    SERIES = 10
+    EXCEEDED = "exceeded ts-max-matched-series"
+
+    # Every command that resolves a selector list to series. TS.LABELSTATS and the
+    # label-search family are included because they reach the planner by their own routes,
+    # not through `querier.rs`.
+    COMMANDS = [
+        ("TS.QUERYINDEX", ["job=api"]),
+        ("TS.MGET", ["FILTER", "job=api"]),
+        ("TS.MRANGE", ["-", "+", "FILTER", "job=api"]),
+        ("TS.MREVRANGE", ["-", "+", "FILTER", "job=api"]),
+        ("TS.MDEL", ["FILTER", "job=api"]),
+        ("TS.QUERYLABELS", ["LABELS", "FILTER", "job=api"]),
+        ("TS.LABELNAMES", ["FILTER", "job=api"]),
+        ("TS.LABELVALUES", ["id", "FILTER", "job=api"]),
+        ("TS.LABELSTATS", ["LABEL", "id", "FILTER", "job=api"]),
+    ]
+
+    def set_config(self, name, value):
+        self.client.execute_command("CONFIG", "SET", f"ts.{name}", value)
+
+    def seed(self):
+        for i in range(self.SERIES):
+            self.client.execute_command(
+                "TS.CREATE", f"m{i}", "LABELS", "job", "api", "id", f"s{i}"
+            )
+            self.client.execute_command("TS.ADD", f"m{i}", 1000, i)
+
+    def enforce(self, limit):
+        self.set_config("ts-max-matched-series", limit)
+        self.set_config("ts-query-limit-mode", "enforce")
+
+    def reset(self):
+        self.set_config("ts-query-limit-mode", "warn")
+        self.set_config("ts-max-matched-series", 0)
+
+    def test_default_is_off(self):
+        assert (
+            self.client.execute_command("CONFIG", "GET", "ts.ts-max-matched-series")[1]
+            == b"0"
+        )
+        assert (
+            self.client.execute_command("CONFIG", "GET", "ts.ts-query-limit-mode")[1]
+            == b"warn"
+        )
+
+    @pytest.mark.parametrize("command,args", COMMANDS)
+    def test_cap_rejects_every_selector_command(self, command, args):
+        self.seed()
+        try:
+            # Rejection first, then the same command at the limit against the same data. That
+            # order matters for TS.MDEL: the cap trips before anything is deleted, so the
+            # second call still sees all ten series — which is itself the assertion that the
+            # check really is pre-flight.
+            self.enforce(self.SERIES - 1)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command(command, *args)
+
+            self.enforce(self.SERIES)
+            self.client.execute_command(command, *args)
+        finally:
+            self.reset()
+
+    def test_error_reports_both_numbers(self):
+        # An operator who hits the cap needs the configured value and the observed one to
+        # decide between fixing the query and raising the limit.
+        self.seed()
+        try:
+            self.enforce(4)
+            with pytest.raises(ResponseError) as excinfo:
+                self.client.execute_command("TS.QUERYINDEX", "job=api")
+            msg = str(excinfo.value)
+            assert "limit 4" in msg, msg
+            assert f"matched {self.SERIES}" in msg, msg
+        finally:
+            self.reset()
+
+    def test_card_without_a_date_range_is_capped(self):
+        # This path counts postings through `get_cardinality_by_selectors` and never reaches
+        # querier.rs, where §2.3 originally placed the check. Charging inside
+        # `postings_for_selectors` is what covers it.
+        self.seed()
+        try:
+            self.enforce(self.SERIES - 1)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command("TS.CARD", "FILTER", "job=api")
+        finally:
+            self.reset()
+
+    def test_card_with_a_date_range_is_capped(self):
+        # The other TS.CARD branch, which does go through querier.rs.
+        self.seed()
+        try:
+            self.enforce(self.SERIES - 1)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command(
+                    "TS.CARD", "FILTER_BY_RANGE", 0, 9999, "FILTER", "job=api"
+                )
+        finally:
+            self.reset()
+
+    def test_warn_mode_answers_in_full(self):
+        # The rollout lever. A warn-mode breach must not truncate: a silently short result is
+        # worse than either failing or answering, and scripts pipe TS.QUERYINDEX into TS.MDEL.
+        self.seed()
+        try:
+            self.set_config("ts-max-matched-series", 2)
+            self.set_config("ts-query-limit-mode", "warn")
+            result = self.client.execute_command("TS.QUERYINDEX", "job=api")
+            assert len(result) == self.SERIES
+        finally:
+            self.reset()
+
+    def test_cap_is_disabled_by_zero(self):
+        self.seed()
+        try:
+            self.set_config("ts-query-limit-mode", "enforce")
+            self.set_config("ts-max-matched-series", 0)
+            assert len(self.client.execute_command("TS.QUERYINDEX", "job=api")) == self.SERIES
+        finally:
+            self.reset()
+
+    def test_cap_counts_matches_not_returned_rows(self):
+        # TS.MRANGE with a range that selects no samples still matches every series, and the
+        # cap is on matches. Bounding the reply instead would leave the expensive part — every
+        # key opened, every guard held — entirely unbounded.
+        self.seed()
+        try:
+            self.enforce(self.SERIES - 1)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command(
+                    "TS.MRANGE", 5000, 6000, "FILTER", "job=api"
+                )
+        finally:
+            self.reset()
+
+    def test_querylabels_without_a_filter_is_capped(self):
+        # "Every indexed series" never reaches the planner, so it is the one selector-less
+        # path that would still open every key. It is charged against the cap explicitly.
+        self.seed()
+        try:
+            self.enforce(self.SERIES - 1)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command("TS.QUERYLABELS", "LABELS")
+
+            self.enforce(self.SERIES)
+            self.client.execute_command("TS.QUERYLABELS", "LABELS")
+        finally:
+            self.reset()

@@ -14,6 +14,7 @@ use crate::series::index::{
     DEFAULT_SERIES_BATCH_SIZE, SeriesCursor, SeriesSelection, for_each_planned_series,
     read_planned, with_matched_series,
 };
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::{MGetRequest, MGetSeriesData, MatchFilterOptions};
 use crate::series::{get_latest_compaction_sample, get_series_labels};
 use std::ops::ControlFlow;
@@ -159,20 +160,27 @@ pub fn process_mget_request(
     let opts: MatchFilterOptions = options.filters.into();
     let selected_labels = &options.selected_labels;
 
-    with_matched_series(ctx, &mut series, &opts, |acc, series, series_key| {
-        let (sample, labels) = mget_series_fields(
-            ctx,
-            series,
-            options.latest,
-            options.with_labels,
-            selected_labels,
-        );
-        acc.push(MGetSeriesData {
-            sample,
-            labels,
-            series_key,
-        });
-    })?;
+    let budget = QueryBudget::from_config();
+    with_matched_series(
+        ctx,
+        &mut series,
+        &opts,
+        &budget,
+        |acc, series, series_key| {
+            let (sample, labels) = mget_series_fields(
+                ctx,
+                series,
+                options.latest,
+                options.with_labels,
+                selected_labels,
+            );
+            acc.push(MGetSeriesData {
+                sample,
+                labels,
+                series_key,
+            });
+        },
+    )?;
 
     Ok(series)
 }
@@ -186,11 +194,13 @@ pub fn read_mget_values<S: GilSource + ?Sized>(
 ) -> ValkeyResult<Vec<MGetValue>> {
     let opts: MatchFilterOptions = options.filters.into();
     let selected_labels = &options.selected_labels;
+    let budget = QueryBudget::from_config();
     let replan = || {
         SeriesCursor::plan(
             src.db(),
             SeriesSelection::Matching(&opts.matchers),
             opts.date_range,
+            &budget,
         )
     };
 

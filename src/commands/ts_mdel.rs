@@ -7,6 +7,7 @@ use crate::commands::ts_mdel_fanout_command::MDelFanoutCommand;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::labels::filters::SeriesSelector;
+use crate::series::query_budget::QueryBudget;
 use crate::series::{TimestampRange, delete_series_by_selectors};
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -53,7 +54,8 @@ pub fn ts_mdel_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // this path and on the clustered one above. Replicating verbatim here as well would apply the
     // deletion twice on the replica, and would re-resolve relative timestamp bounds against the
     // replica's clock.
-    let total_deleted = delete_series_by_selectors(ctx, &filters, date_range)?;
+    let budget = QueryBudget::from_config();
+    let total_deleted = delete_series_by_selectors(ctx, &filters, date_range, &budget)?;
 
     Ok(ValkeyValue::from(total_deleted))
 }

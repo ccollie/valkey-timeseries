@@ -7,6 +7,7 @@ use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
 use crate::series::index::count_matched_series;
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::{Context, Status, ValkeyResult};
 
@@ -45,7 +46,9 @@ impl FanoutClientCommand for CardFanoutCommand {
         let options = deserialize_match_filter_options(req.range, Some(req.filters))?;
         // Range-filtered counts take the lock a batch at a time; index-only counts retain
         // their bitmap-cardinality fast path.
-        let count = count_matched_series(ctx, options.date_range, &options.matchers)? as u64;
+        let budget = QueryBudget::from_config();
+        let count =
+            count_matched_series(ctx, options.date_range, &options.matchers, &budget)? as u64;
         Ok(CountResponse { count })
     }
 

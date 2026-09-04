@@ -29,6 +29,7 @@ use crate::series::index::{
     check_label_query_permissions, label_search_exceeds_inline_budget, label_search_selection,
     normalize_limit, plan_if_cheap, read_db_index,
 };
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -446,9 +447,10 @@ pub(crate) fn label_search_targets(context: &Context, tags: &[String]) -> Fanout
 pub(crate) fn process_label_search_request<S: GilSource + ?Sized>(
     src: &S,
     parsed: &LabelNameSearchArgs,
+    budget: &QueryBudget,
 ) -> ValkeyResult<LabelQueryResult> {
     let raw_hints = parsed.build_search_hints()?;
-    process_label_search_with_hints(src, parsed, &raw_hints, None)
+    process_label_search_with_hints(src, parsed, &raw_hints, None, budget)
 }
 
 /// `plan`, when given, is `parsed.series_filter` planned already ([`plan_series_filter`]).
@@ -457,6 +459,7 @@ fn process_label_search_with_hints<S: GilSource + ?Sized>(
     parsed: &LabelNameSearchArgs,
     raw_hints: &SearchHints,
     plan: Option<SeriesCursor>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<LabelQueryResult> {
     let querier = DefaultLabelQuerier;
     let select_hints =
@@ -475,15 +478,23 @@ fn process_label_search_with_hints<S: GilSource + ?Sized>(
         LabelSearchType::Unspecified => Err(ValkeyError::Str(
             "TSDB: LabelSearchType::Unspecified on the wire — protocol error",
         )),
-        LabelSearchType::Name => Ok(querier.get_label_names(src, select_hints, Some(raw_hints))?),
+        LabelSearchType::Name => {
+            Ok(querier.get_label_names(src, select_hints, Some(raw_hints), budget)?)
+        }
         LabelSearchType::Value => {
             let label = parsed.label.as_ref().ok_or({
                 ValkeyError::Str("TSDB: label name must be provided for label value search")
             })?;
-            Ok(querier.get_label_values(src, label.as_str(), select_hints, Some(raw_hints))?)
+            Ok(querier.get_label_values(
+                src,
+                label.as_str(),
+                select_hints,
+                Some(raw_hints),
+                budget,
+            )?)
         }
         LabelSearchType::MetricName => {
-            Ok(querier.get_metric_names(src, select_hints, Some(raw_hints))?)
+            Ok(querier.get_metric_names(src, select_hints, Some(raw_hints), budget)?)
         }
     }
 }
@@ -550,7 +561,8 @@ pub(super) fn run_label_search(
     check_label_query_permissions(ctx)?;
 
     let hints = parsed.build_search_hints()?;
-    let plan = plan_series_filter(ctx, &parsed)?;
+    let budget = QueryBudget::from_config();
+    let plan = plan_series_filter(ctx, &parsed, &budget)?;
     if should_run_in_background(ctx, &parsed, &hints, plan.as_ref())
         && can_read_on_analysis_lane(ctx)
     {
@@ -559,7 +571,7 @@ pub(super) fn run_label_search(
             ctx,
             "label search",
             move |src| {
-                let result = process_label_search_with_hints(src, &parsed, &hints, plan)?;
+                let result = process_label_search_with_hints(src, &parsed, &hints, plan, &budget)?;
                 let cursor = parsed.next_cursor(&result);
                 Ok((result, cursor))
             },
@@ -569,7 +581,7 @@ pub(super) fn run_label_search(
         );
     }
 
-    let query_result = process_label_search_with_hints(ctx, &parsed, &hints, plan)?;
+    let query_result = process_label_search_with_hints(ctx, &parsed, &hints, plan, &budget)?;
     let cursor = parsed.next_cursor(&query_result);
     reply_with_label_search_result(ctx, query_result, parsed.include_metadata, cursor)
 }
@@ -609,13 +621,18 @@ fn inline_entries_budget(is_name_scan: bool, search_terms: usize) -> usize {
 fn plan_series_filter(
     ctx: &Context,
     parsed: &LabelNameSearchArgs,
+    budget: &QueryBudget,
 ) -> ValkeyResult<Option<SeriesCursor>> {
-    plan_match_filter(get_current_db(ctx), &parsed.series_filter)
+    plan_match_filter(get_current_db(ctx), &parsed.series_filter, budget)
 }
 
 /// [`plan_series_filter`] in database `db`. Plans the selection the read itself would
 /// ([`label_search_selection`]), so a date range without selectors covers every series.
-fn plan_match_filter(db: i32, filter: &MatchFilterOptions) -> ValkeyResult<Option<SeriesCursor>> {
+fn plan_match_filter(
+    db: i32,
+    filter: &MatchFilterOptions,
+    budget: &QueryBudget,
+) -> ValkeyResult<Option<SeriesCursor>> {
     if filter.matchers.is_empty() && filter.date_range.is_none() {
         return Ok(None);
     }
@@ -623,6 +640,7 @@ fn plan_match_filter(db: i32, filter: &MatchFilterOptions) -> ValkeyResult<Optio
         db,
         label_search_selection(&filter.matchers),
         filter.date_range,
+        budget,
     )
 }
 
@@ -697,7 +715,7 @@ mod tests {
                 date_range,
                 ..Default::default()
             };
-            plan_match_filter(DB, &filter)
+            plan_match_filter(DB, &filter, &QueryBudget::unlimited())
                 .unwrap()
                 .map(|plan| plan.remaining())
         };
@@ -706,9 +724,13 @@ mod tests {
         let api = parse_series_selector("job=api").unwrap();
         assert_eq!(planned(vec![api]), Some(2));
         assert!(
-            plan_match_filter(DB, &MatchFilterOptions::default())
-                .unwrap()
-                .is_none()
+            plan_match_filter(
+                DB,
+                &MatchFilterOptions::default(),
+                &QueryBudget::unlimited()
+            )
+            .unwrap()
+            .is_none()
         );
         clear_timeseries_index(DB);
     }

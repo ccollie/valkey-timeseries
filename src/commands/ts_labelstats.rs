@@ -6,6 +6,7 @@ use crate::common::acl::check_metadata_permissions;
 use crate::common::replies::ReplyContext;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{PostingStat, PostingsStats, read_timeseries_index};
+use crate::series::query_budget::QueryBudget;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// `TS.LABELSTATS` without a `FILTER` block: the command name plus `LABEL <label>`,
@@ -52,13 +53,16 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
         return LabelTotalsFanoutCommand::new(options, series_only).exec(ctx);
     }
 
+    let budget = QueryBudget::from_config();
+
     if options.totals {
         let index = read_timeseries_index(ctx);
         let reply_ctx = ReplyContext::new(ctx.ctx);
         if series_only {
             reply_with_label_totals(&reply_ctx, index.count() as u64, None, false);
         } else {
-            let totals = index.label_totals_by_selectors(&options.filters, false, &|| false)?;
+            let totals =
+                index.label_totals_by_selectors(&options.filters, false, &budget, &|| false)?;
             let distinct = (totals.label_names.len() as u64, totals.pair_count);
             reply_with_label_totals(&reply_ctx, totals.series_count, Some(distinct), false);
         }
@@ -74,8 +78,12 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     // `seriesCountByFocusLabelValue` is reported only when a focus label was asked for: without
     // `LABEL` the index skips it. `LABEL ""` still counts as asking, and focuses on the metric
     // name.
-    let stats =
-        index.stats_by_selectors(&options.filters, options.label.as_deref(), options.limit)?;
+    let stats = index.stats_by_selectors(
+        &options.filters,
+        options.label.as_deref(),
+        options.limit,
+        &budget,
+    )?;
     let reply_ctx = ReplyContext::new(ctx.ctx);
 
     reply_with_postings_stats(&reply_ctx, &stats);

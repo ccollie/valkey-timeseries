@@ -18,6 +18,7 @@ use crate::series::index::{
     LabelSearchResult as IndexLabelSearchResult, ResumePoint, SEARCH_RESULT_LIMIT_MAX, SearchHints,
     SearchResultOrdering, apply_search_hints,
 };
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MatchFilterOptions;
 use ahash::AHashMap;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
@@ -147,7 +148,8 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
         // Not under one lock hold: the search takes the lock a batch of matched series at a
         // time, so a broad selector does not stall the main thread for the whole read.
-        let results = process_label_search_request(ctx, &parsed)?;
+        let budget = QueryBudget::from_config();
+        let results = process_label_search_request(ctx, &parsed, &budget)?;
 
         Ok(LabelSearchResponse {
             has_more: results.has_more,

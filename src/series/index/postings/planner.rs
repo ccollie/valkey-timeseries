@@ -12,6 +12,7 @@ use super::terms::{Terms, ValueSource, union_cow};
 use super::{EMPTY_BITMAP, Postings, PostingsBitmap};
 use crate::error_consts::UNBOUNDED_SELECTOR;
 use crate::labels::filters::{FilterList, LabelFilter, PredicateMatch, SeriesSelector};
+use crate::series::query_budget::QueryBudget;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use valkey_module::{ValkeyError, ValkeyResult};
@@ -215,15 +216,16 @@ impl<'a> Terms<'a> {
     pub(super) fn postings_for_selectors(
         self,
         selectors: &[SeriesSelector],
+        budget: &QueryBudget,
     ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
         if !selectors.is_empty() && !selectors.iter().any(SeriesSelector::is_bounded) {
             return Err(ValkeyError::Str(UNBOUNDED_SELECTOR));
         }
-        match selectors {
-            [] => Ok(Cow::Borrowed(&*EMPTY_BITMAP)),
+        let result = match selectors {
+            [] => Cow::Borrowed(&*EMPTY_BITMAP),
             [selector] => {
                 let result = self.postings_for_selector(selector)?;
-                Ok(self.mask_cow(result))
+                self.mask_cow(result)
             }
             _ => {
                 let first = self.postings_for_selector(&selectors[0])?;
@@ -236,9 +238,23 @@ impl<'a> Terms<'a> {
 
                 self.mask(&mut result);
 
-                Ok(Cow::Owned(result))
+                Cow::Owned(result)
             }
-        }
+        };
+
+        // The matched-series cap, charged here rather than at each `querier.rs` entry point
+        // (as the plan sketched) so that it cannot be forgotten by a caller. `TS.CARD` without
+        // a date range is why that matters: it counts postings through
+        // `get_cardinality_by_selectors` and never touches the querier at all.
+        //
+        // Counting after masking is deliberate — a stale id is not a match, and charging the
+        // caller for one would make the cap depend on how recently the index was swept.
+        //
+        // `cardinality()` on a roaring bitmap is O(#containers), so this runs before a single
+        // key is opened: the cap bounds the *work still to come*, which is the whole point.
+        budget.check_matched(result.cardinality())?;
+
+        Ok(result)
     }
 
     fn process_or_matchers(self, filters: &[FilterList]) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
@@ -278,8 +294,9 @@ impl Postings {
     pub fn postings_for_selectors<'a>(
         &'a self,
         selectors: &[SeriesSelector],
+        budget: &QueryBudget,
     ) -> ValkeyResult<Cow<'a, PostingsBitmap>> {
-        self.terms().postings_for_selectors(selectors)
+        self.terms().postings_for_selectors(selectors, budget)
     }
 }
 
@@ -316,6 +333,7 @@ where
 mod tests {
     use super::*;
     use crate::labels::filters::{MatchOp, PredicateValue};
+    use crate::series::query_budget::{LimitKind, QueryLimits};
 
     fn filter(label: &str, matcher: PredicateMatch) -> LabelFilter {
         LabelFilter {
@@ -950,7 +968,7 @@ mod tests {
         }]);
 
         let err = postings
-            .postings_for_selectors(std::slice::from_ref(&negative))
+            .postings_for_selectors(std::slice::from_ref(&negative), &QueryBudget::unlimited())
             .expect_err("a negative-only selector list would seed from the whole keyspace");
         assert_eq!(err.to_string(), UNBOUNDED_SELECTOR);
 
@@ -961,7 +979,7 @@ mod tests {
             matcher: PredicateMatch::Equal(PredicateValue::String("client-1".to_string())),
         }]);
         let result = postings
-            .postings_for_selectors(&[negative, bounded])
+            .postings_for_selectors(&[negative, bounded], &QueryBudget::unlimited())
             .expect("a bounded sibling makes the list bounded");
         assert_eq!(result.cardinality(), 1);
         assert!(result.contains(2));
@@ -987,5 +1005,97 @@ mod tests {
             .expect("a group with nothing to intersect seeds from all postings");
         assert_eq!(result.cardinality(), 1);
         assert!(result.contains(2));
+    }
+
+    /// A postings index with `n` series, all carrying `job="api"` plus a unique `id`.
+    fn postings_with_series(n: u64) -> Postings {
+        let mut postings = Postings::default();
+        for i in 1..=n {
+            postings.add_posting_for_label_value(i, "job", "api");
+            postings.add_posting_for_label_value(i, "id", &format!("s{i}"));
+        }
+        postings
+    }
+
+    fn job_selector() -> SeriesSelector {
+        SeriesSelector::with_filters(vec![LabelFilter {
+            label: "job".to_string(),
+            matcher: PredicateMatch::Equal(PredicateValue::String("api".to_string())),
+        }])
+    }
+
+    fn limits_with_matched(max_matched_series: u64) -> QueryLimits {
+        QueryLimits {
+            max_matched_series,
+            ..QueryLimits::unlimited()
+        }
+    }
+
+    #[test]
+    fn test_matched_series_cap_rejects_when_enforcing() {
+        let postings = postings_with_series(10);
+        let selectors = [job_selector()];
+
+        let budget = QueryBudget::with_limits(limits_with_matched(10), true);
+        let result = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("exactly at the limit is accepted");
+        assert_eq!(result.cardinality(), 10);
+
+        let budget = QueryBudget::with_limits(limits_with_matched(9), true);
+        let err = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect_err("one over the limit");
+        let msg = err.to_string();
+        assert!(msg.contains("ts-max-matched-series"), "{msg}");
+        assert!(msg.contains("limit 9"), "{msg}");
+        assert!(msg.contains("matched 10"), "{msg}");
+    }
+
+    #[test]
+    fn test_matched_series_cap_is_advisory_in_warn_mode() {
+        // The rollout lever: the breach is recorded so `INFO` and the slow-filter log can see
+        // it, but the query still answers. Nothing about the result may differ from an
+        // unlimited run — a warn-mode cap that truncated would be a silent wrong answer.
+        let postings = postings_with_series(10);
+        let selectors = [job_selector()];
+
+        let budget = QueryBudget::with_limits(limits_with_matched(3), false);
+        let result = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("warn mode does not fail the command");
+        assert_eq!(result.cardinality(), 10, "warn mode must not truncate");
+        assert_eq!(budget.breach(), Some(LimitKind::MatchedSeries));
+        assert_eq!(budget.stats().matched_series, 10);
+    }
+
+    #[test]
+    fn test_matched_series_cap_is_charged_after_stale_masking() {
+        // A stale id is a series whose key is already gone; it is not a match, and charging
+        // the caller for one would make the cap depend on how recently the index was swept.
+        let mut postings = postings_with_series(10);
+        for id in 1..=5 {
+            postings.mark_id_as_stale(id);
+        }
+        let selectors = [job_selector()];
+
+        let budget = QueryBudget::with_limits(limits_with_matched(5), true);
+        let result = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("the five stale ids do not count against the cap");
+        assert_eq!(result.cardinality(), 5);
+        assert_eq!(budget.stats().matched_series, 5);
+    }
+
+    #[test]
+    fn test_matched_series_cap_disabled_by_zero() {
+        let postings = postings_with_series(10);
+        let selectors = [job_selector()];
+        let budget = QueryBudget::with_limits(limits_with_matched(0), true);
+        let result = postings
+            .postings_for_selectors(&selectors, &budget)
+            .expect("0 means unlimited");
+        assert_eq!(result.cardinality(), 10);
+        assert_eq!(budget.breach(), None);
     }
 }

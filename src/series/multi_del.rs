@@ -6,6 +6,7 @@ use crate::config::num_threads;
 use crate::error::{TsdbError, TsdbResult};
 use crate::labels::filters::SeriesSelector;
 use crate::series::index::{PostingsBitmap, read_timeseries_index, with_timeseries_postings};
+use crate::series::query_budget::QueryBudget;
 use crate::series::{
     SeriesGuardMut, SeriesRef, TimeSeries, TimestampRange, batch_feeds_itself, is_key_in_use,
     resync_rules_after_removal, try_get_timeseries_mut,
@@ -40,13 +41,14 @@ pub fn delete_series_by_selectors(
     ctx: &Context,
     selectors: &[SeriesSelector],
     date_range: Option<TimestampRange>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<usize> {
     match date_range {
         Some(range) => {
             let (start_ts, end_ts) = range.get_timestamps(None);
-            handle_delete_range(ctx, selectors, start_ts, end_ts)
+            handle_delete_range(ctx, selectors, start_ts, end_ts, budget)
         }
-        None => handle_delete_keys(ctx, selectors),
+        None => handle_delete_keys(ctx, selectors, budget),
     }
 }
 
@@ -65,10 +67,14 @@ fn delete_key(ctx: &Context, key: &ValkeyString) -> ValkeyResult<usize> {
     }
 }
 
-fn handle_delete_keys(ctx: &Context, filters: &[SeriesSelector]) -> ValkeyResult<usize> {
+fn handle_delete_keys(
+    ctx: &Context,
+    filters: &[SeriesSelector],
+    budget: &QueryBudget,
+) -> ValkeyResult<usize> {
     // get keys from ids
     let index = read_timeseries_index(ctx);
-    let keys = index.keys_for_selectors(ctx, filters, Some(AclPermissions::DELETE))?;
+    let keys = index.keys_for_selectors(ctx, filters, Some(AclPermissions::DELETE), budget)?;
     let mut total_deleted = 0;
     for key in keys {
         let key = create_key_string(ctx, key.as_ref());
@@ -86,10 +92,11 @@ fn handle_delete_range(
     filters: &[SeriesSelector],
     start: Timestamp,
     end: Timestamp,
+    budget: &QueryBudget,
 ) -> ValkeyResult<usize> {
     // we iterate over ids instead of keys to be able to do parallel deletions
     let ids = with_timeseries_postings(ctx, |index| {
-        let ids = index.postings_for_selectors(filters)?.into_owned();
+        let ids = index.postings_for_selectors(filters, budget)?.into_owned();
         Ok::<PostingsBitmap, ValkeyError>(ids)
     })?;
 

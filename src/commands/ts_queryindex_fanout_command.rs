@@ -5,6 +5,7 @@ use crate::common::replies::{ReplyContext, reply_with_slice};
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
 use crate::series::index::series_keys_by_selectors;
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MatchFilterOptions;
 use std::collections::BTreeSet;
 use valkey_module::{Context, Status, ValkeyResult};
@@ -43,7 +44,8 @@ impl FanoutClientCommand for QueryIndexFanoutCommand {
     ) -> ValkeyResult<KeyListResponse> {
         let options = deserialize_match_filter_options(req.range, Some(req.filters))?;
         // The protobuf message owns each key separately.
-        let keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range)?;
+        let budget = QueryBudget::from_config();
+        let keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range, &budget)?;
         Ok(KeyListResponse {
             keys: keys.into_vecs(),
         })

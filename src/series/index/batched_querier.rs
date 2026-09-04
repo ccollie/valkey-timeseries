@@ -52,6 +52,7 @@ use crate::common::context::create_key_string;
 use crate::common::threads::GilSource;
 use crate::error_consts;
 use crate::labels::filters::{LabelFilter, PredicateMatch, SeriesSelector};
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MetaDateRangeFilter;
 use crate::series::{
     SeriesGuard, SeriesRef, TimeSeries, try_get_timeseries, try_get_timeseries_as,
@@ -134,13 +135,19 @@ pub fn for_each_series<S, F>(
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
     batch_size: NonZeroUsize,
+    budget: &QueryBudget,
     f: F,
 ) -> ValkeyResult<()>
 where
     S: GilSource + ?Sized,
     F: for<'g> FnMut(&'g Context, SeriesGuard<'g>, &ValkeyString) -> ValkeyResult<ControlFlow<()>>,
 {
-    let cursor = SeriesCursor::plan(src.db(), SeriesSelection::Matching(selectors), range)?;
+    let cursor = SeriesCursor::plan(
+        src.db(),
+        SeriesSelection::Matching(selectors),
+        range,
+        budget,
+    )?;
     for_each_planned_series(src, cursor, batch_size, f)
 }
 
@@ -178,6 +185,7 @@ pub fn plan_if_cheap(
     db: i32,
     selection: SeriesSelection<'_>,
     range: Option<MetaDateRangeFilter>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<Option<SeriesCursor>> {
     let cheap = match selection {
         SeriesSelection::All => true,
@@ -186,7 +194,7 @@ pub fn plan_if_cheap(
     if !cheap {
         return Ok(None);
     }
-    SeriesCursor::plan(db, selection, range).map(Some)
+    SeriesCursor::plan(db, selection, range, budget).map(Some)
 }
 
 /// See [`plan_if_cheap`].
@@ -336,6 +344,7 @@ pub fn for_each_series_batch<S, F>(
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
     batch_size: NonZeroUsize,
+    budget: &QueryBudget,
     mut f: F,
 ) -> ValkeyResult<()>
 where
@@ -345,7 +354,12 @@ where
         &[(SeriesGuard<'g>, ValkeyString)],
     ) -> ValkeyResult<ControlFlow<()>>,
 {
-    let cursor = SeriesCursor::plan(src.db(), SeriesSelection::Matching(selectors), range)?;
+    let cursor = SeriesCursor::plan(
+        src.db(),
+        SeriesSelection::Matching(selectors),
+        range,
+        budget,
+    )?;
     visit_batches(
         src,
         cursor,
@@ -371,6 +385,7 @@ pub fn for_each_series_batch_then<S, T, W, F, G>(
     selectors: &[SeriesSelector],
     range: Option<MetaDateRangeFilter>,
     limit: BatchLimit<W>,
+    budget: &QueryBudget,
     mut copy: F,
     process: G,
 ) -> ValkeyResult<()>
@@ -380,7 +395,12 @@ where
     F: for<'g> FnMut(&'g Context, &[(SeriesGuard<'g>, ValkeyString)]) -> ValkeyResult<T>,
     G: FnMut(T) -> ValkeyResult<ControlFlow<()>>,
 {
-    let cursor = SeriesCursor::plan(src.db(), SeriesSelection::Matching(selectors), range)?;
+    let cursor = SeriesCursor::plan(
+        src.db(),
+        SeriesSelection::Matching(selectors),
+        range,
+        budget,
+    )?;
     visit_batches(src, cursor, limit, |ctx, batch| copy(ctx, batch), process)
 }
 
@@ -483,10 +503,15 @@ impl SeriesCursor {
     /// even when the read will be one batch: the cursor outlives the postings read lock, and
     /// each batch takes that lock again, and the write lock to record stale ids, which a
     /// borrowed bitmap would hold it against. The copy is a fraction of a byte per id.
+    ///
+    /// Every selector read is planned here or in `querier::resolve_series_keys`, so `budget`
+    /// is charged before any key is opened. A read planned again after a `SWAPDB` is charged
+    /// for the new plan too: it is work the command did.
     pub fn plan(
         db: i32,
         selection: SeriesSelection<'_>,
         range: Option<MetaDateRangeFilter>,
+        budget: &QueryBudget,
     ) -> ValkeyResult<Self> {
         let index = read_db_index(db);
         // Read with the ids, under the same postings lock: `SWAPDB` changes both under the
@@ -495,10 +520,16 @@ impl SeriesCursor {
         let generation = index.generation();
         let ids = match selection {
             SeriesSelection::Matching([]) => PostingsBitmap::new(),
-            SeriesSelection::Matching(selectors) => {
-                postings.postings_for_selectors(selectors)?.into_owned()
+            SeriesSelection::Matching(selectors) => postings
+                .postings_for_selectors(selectors, budget)?
+                .into_owned(),
+            SeriesSelection::All => {
+                // A selector-less read (`TS.QUERYLABELS` without `FILTER`) never reaches the
+                // planner and would otherwise be the one path that opens every key uncounted,
+                // so charge it against the same cap here.
+                budget.check_matched(postings.all_postings.cardinality())?;
+                postings.all_postings.clone()
             }
-            SeriesSelection::All => postings.all_postings.clone(),
         };
         Ok(Self::planned(db, range, ids, generation))
     }
@@ -976,7 +1007,8 @@ mod tests {
         index
             .get_postings_mut()
             .add_posting_for_label_value(3, "__name__", "cpu");
-        let mut cursor = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
+        let mut cursor =
+            SeriesCursor::plan(DB, SeriesSelection::All, None, &QueryBudget::unlimited()).unwrap();
         let next_batch = |cursor: &mut SeriesCursor, max| {
             let mut keys = KeyList::new();
             cursor.next_key_batch(max, &mut keys).unwrap();
@@ -1037,11 +1069,13 @@ mod tests {
         const B: i32 = 7304;
         swappable_dbs(A, B);
 
-        let cursor = SeriesCursor::plan(A, SeriesSelection::All, None).unwrap();
+        let cursor =
+            SeriesCursor::plan(A, SeriesSelection::All, None, &QueryBudget::unlimited()).unwrap();
         swap_dbs(A, B);
         assert_swapped(read_keys(cursor));
 
-        let cursor = SeriesCursor::plan(A, SeriesSelection::All, None).unwrap();
+        let cursor =
+            SeriesCursor::plan(A, SeriesSelection::All, None, &QueryBudget::unlimited()).unwrap();
         clear_timeseries_index(A);
         assert_swapped(read_keys(cursor));
 
@@ -1054,13 +1088,14 @@ mod tests {
         const A: i32 = 7305;
         const B: i32 = 7306;
         swappable_dbs(A, B);
-        let stale = SeriesCursor::plan(A, SeriesSelection::All, None).unwrap();
+        let stale =
+            SeriesCursor::plan(A, SeriesSelection::All, None, &QueryBudget::unlimited()).unwrap();
         swap_dbs(A, B);
 
         let mut attempts = 0;
         let keys = read_planned(
             Some(stale),
-            || SeriesCursor::plan(A, SeriesSelection::All, None),
+            || SeriesCursor::plan(A, SeriesSelection::All, None, &QueryBudget::unlimited()),
             |cursor| {
                 attempts += 1;
                 read_keys(cursor)
@@ -1083,7 +1118,7 @@ mod tests {
         let mut attempts = 0;
         let result = read_planned(
             None,
-            || SeriesCursor::plan(A, SeriesSelection::All, None),
+            || SeriesCursor::plan(A, SeriesSelection::All, None, &QueryBudget::unlimited()),
             |cursor| {
                 attempts += 1;
                 swap_dbs(A, B);
@@ -1144,7 +1179,8 @@ mod tests {
             index.index_timeseries(&series(id, name), format!("k{id}").as_bytes());
         }
         let planned = |selection| {
-            let mut cursor = SeriesCursor::plan(DB, selection, None).unwrap();
+            let mut cursor =
+                SeriesCursor::plan(DB, selection, None, &QueryBudget::unlimited()).unwrap();
             drain(&mut cursor, 8).concat()
         };
         let cpu = [SeriesSelector::parse("__name__=cpu").unwrap()];

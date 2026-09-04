@@ -9,6 +9,7 @@ use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{
     KeyList, SeriesCursor, SeriesSelection, series_keys_by_selectors_planned,
 };
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MatchFilterOptions;
 use valkey_module::ValkeyError::WrongArity;
 use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
@@ -50,16 +51,17 @@ pub fn ts_queryindex_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     // that is done in batches; building the reply and freeing the keys then leave the main
     // thread entirely. Keys are replied in index order: the contract leaves order undefined,
     // and sorting cost a large read about 40%.
+    let budget = QueryBudget::from_config();
     let selection = SeriesSelection::Matching(&options.matchers);
-    match schedule_series_read(ctx, selection, options.date_range)? {
+    match schedule_series_read(ctx, selection, options.date_range, &budget)? {
         SeriesReadPlacement::Background(plan) => run_read_on_analysis_lane(
             ctx,
             "series query",
-            move |src| read_keys(src, plan, &options),
+            move |src| read_keys(src, plan, &options, &budget),
             |reply_ctx, keys| reply_with_keys(reply_ctx, &keys),
         ),
         SeriesReadPlacement::Inline(plan) => {
-            let keys = read_keys(ctx, plan, &options)?;
+            let keys = read_keys(ctx, plan, &options, &budget)?;
             reply_with_keys(ctx, &keys);
             Ok(ValkeyValue::NoReply)
         }
@@ -71,8 +73,9 @@ fn read_keys<S: GilSource + ?Sized>(
     src: &S,
     plan: Option<SeriesCursor>,
     options: &MatchFilterOptions,
+    budget: &QueryBudget,
 ) -> ValkeyResult<KeyList> {
-    series_keys_by_selectors_planned(src, plan, &options.matchers, options.date_range)
+    series_keys_by_selectors_planned(src, plan, &options.matchers, options.date_range, budget)
 }
 
 fn reply_with_keys<C: IntoRawCtx + Copy>(ctx: C, keys: &KeyList) {

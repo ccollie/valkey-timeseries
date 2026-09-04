@@ -7,6 +7,7 @@ use crate::common::replies::{ReplyContext, reply_with_string_set};
 use crate::common::threads::GilSource;
 use crate::fanout::{FanoutClientCommand, is_clustered};
 use crate::series::index::{SeriesCursor, query_labels_distinct_planned, query_labels_selection};
+use crate::series::query_budget::QueryBudget;
 use std::collections::BTreeSet;
 use valkey_module::ValkeyError::WrongArity;
 use valkey_module::{Context, ValkeyResult, ValkeyString, ValkeyValue};
@@ -45,17 +46,23 @@ pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResul
     // A large read runs on the analysis lane, which gives the module lock back between
     // batches, so the main thread keeps serving other clients. The lane reads through the
     // caller's ACL user, so unreadable series are omitted per series exactly as inline.
-    match schedule_series_read(ctx, query_labels_selection(&options.matchers), None)? {
+    let budget = QueryBudget::from_config();
+    match schedule_series_read(
+        ctx,
+        query_labels_selection(&options.matchers),
+        None,
+        &budget,
+    )? {
         SeriesReadPlacement::Background(plan) => run_read_on_analysis_lane(
             ctx,
             "label query",
-            move |src| read_labels(src, plan, &options),
+            move |src| read_labels(src, plan, &options, &budget),
             |reply_ctx, values| {
                 reply_with_string_set(reply_ctx, &values);
             },
         ),
         SeriesReadPlacement::Inline(plan) => {
-            let values = read_labels(ctx, plan, &options)?;
+            let values = read_labels(ctx, plan, &options, &budget)?;
             reply_with_string_set(&ReplyContext::new(ctx.ctx), &values);
             Ok(ValkeyValue::NoReply)
         }
@@ -67,6 +74,13 @@ fn read_labels<S: GilSource + ?Sized>(
     src: &S,
     plan: Option<SeriesCursor>,
     options: &QueryLabelsOptions,
+    budget: &QueryBudget,
 ) -> ValkeyResult<BTreeSet<String>> {
-    query_labels_distinct_planned(src, plan, &options.matchers, options.label.as_deref())
+    query_labels_distinct_planned(
+        src,
+        plan,
+        &options.matchers,
+        options.label.as_deref(),
+        budget,
+    )
 }

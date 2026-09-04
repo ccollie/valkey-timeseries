@@ -125,27 +125,41 @@ plans when it is a branch or has a bounded sibling.
 
 ### 2.3 Matched-series cap at the querier choke point (closes F5, F7, most of F2 blast radius)
 
-In `src/series/index/querier.rs`, every public entry (`series_by_selectors`, `series_keys_by_selectors`,
-`count_series_by_selectors`, `query_labels_distinct`) calls `postings_for_selectors` then
-`resolve_series_keys`. Insert one check between them:
+**As implemented, the check is inside `Terms::postings_for_selectors`, not repeated at each
+`querier.rs` entry.** The plan's per-entry placement is one line in four places that a fifth caller
+can forget — and one already does: `TS.CARD` without a date range counts postings through
+`TimeSeriesIndex::get_cardinality_by_selectors` and never touches `querier.rs` at all, so a
+querier-only cap would leave its most common path uncapped. `TS.LABELSTATS` reaches the planner by
+its own route too (`matching_postings` / `stats_by_selectors`).
+
+Charging at the planner's own exit covers every route by construction:
 
 ```rust
-let series_refs = postings.postings_for_selectors(selectors, budget)?;
-budget.check_matched(series_refs.cardinality())?;   // O(#containers), before any key is opened
+budget.check_matched(result.cardinality())?;   // O(#containers), before any key is opened
 ```
 
-This is a single line per entry point and bounds every command that opens keys: `TS.MRANGE`,
-`TS.MREVRANGE`, `TS.MGET`, `TS.MDEL`, `TS.CARD`, `TS.QUERYINDEX`, `TS.QUERYLABELS`, and the
-label-search family (which goes through `label_search_utils.rs`).
+It is charged *after* stale masking: a stale id is not a match, and counting one would make the cap
+depend on how recently the index was swept.
+
+This bounds every command that resolves a selector list: `TS.MRANGE`, `TS.MREVRANGE`, `TS.MGET`,
+`TS.MDEL`, `TS.CARD`, `TS.QUERYINDEX`, `TS.QUERYLABELS`, `TS.LABELSTATS`, and the label-search
+family (which goes through `label_search_utils.rs`).
 
 Per-command policy on breach (from audit §6): **error** for MRANGE/MREVRANGE/MGET/MDEL/CARD;
 **truncate with a trailing marker** is *not* adopted for QUERYINDEX/label commands in this pass —
 error everywhere, because a truncated key list is a correctness hazard for scripts that pipe it into
 `TS.MDEL`. Revisit if operators ask.
 
-Signature change: `postings_for_selectors` and `postings_for_label_filters` (`planner.rs:263,279`)
-gain a `&QueryBudget` parameter so 2.4 can charge inside the planner. Thread it from each command
-handler through `series_by_selectors` and friends.
+Signature change: `postings_for_selectors` gains a `&QueryBudget` parameter, threaded from each
+command handler through `series_by_selectors` and friends (`series_keys_by_selectors`,
+`count_series_by_selectors`, `count_matched_series`, `query_labels_distinct`,
+`keys_for_selectors`, `get_cardinality_by_selectors`, `matching_postings`, `stats_by_selectors`,
+`delete_series_by_selectors`, `with_matched_series`). 2.4 threads it further, into
+`postings_for_label_filters` and the predicate handlers.
+
+Every command handler builds its own with `QueryBudget::from_config()`. `mrange.rs` holds its
+budget across the whole query rather than dropping it after the planner call, because 2.5 charges
+materialized samples against that same instance.
 
 Tests: Rust tests in `postings_query_tests.rs` with a synthetic index above the cap; pytest
 integration tests asserting the error text and that `CONFIG SET ts-max-matched-series 0` disables it.

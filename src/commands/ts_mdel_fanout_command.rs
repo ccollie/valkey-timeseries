@@ -7,6 +7,7 @@ use crate::fanout::FanoutTarget;
 use crate::fanout::{FanoutClientCommand, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
 use crate::labels::filters::SeriesSelector;
+use crate::series::query_budget::QueryBudget;
 use crate::series::{TimestampRange, delete_series_by_selectors};
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult, ValkeyValue};
 
@@ -91,7 +92,8 @@ impl FanoutClientCommand for MDelFanoutCommand {
         // node's replicas. The command itself cannot be propagated from here: this runs in a
         // fanout RPC handler whose context has no client argv for `ReplicateVerbatim` to copy,
         // and a replica replaying `TS.MDEL` would fan the command out a second time.
-        let deleted_count = delete_series_by_selectors(&ctx, &filters, range)?;
+        let budget = QueryBudget::from_config();
+        let deleted_count = delete_series_by_selectors(&ctx, &filters, range, &budget)?;
         Ok(CountResponse {
             count: deleted_count as u64,
         })

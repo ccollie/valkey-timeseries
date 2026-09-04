@@ -7,6 +7,7 @@ mod tests {
     use crate::series::index::{
         PostingStat, TimeSeriesIndex, index_loaded_series, index_series_keep_id, next_timeseries_id,
     };
+    use crate::series::query_budget::QueryBudget;
     use crate::series::time_series::TimeSeries;
     use crate::series::{CompactionRule, SeriesLink};
     use std::time::Duration;
@@ -82,7 +83,7 @@ mod tests {
         // When no selectors are provided, cardinality should be zero.
         let selectors: Vec<SeriesSelector> = Vec::new();
         let cardinality = index
-            .get_cardinality_by_selectors(&selectors)
+            .get_cardinality_by_selectors(&selectors, &QueryBudget::unlimited())
             .expect("call should succeed");
 
         assert_eq!(cardinality, 0);
@@ -100,7 +101,7 @@ mod tests {
         let selectors = vec![selector];
 
         let cardinality = index
-            .get_cardinality_by_selectors(&selectors)
+            .get_cardinality_by_selectors(&selectors, &QueryBudget::unlimited())
             .expect("call should succeed");
 
         // We inserted exactly one matching series.
@@ -133,7 +134,7 @@ mod tests {
         let selectors = vec![selector_region, selector_env_qa];
 
         let cardinality = index
-            .get_cardinality_by_selectors(&selectors)
+            .get_cardinality_by_selectors(&selectors, &QueryBudget::unlimited())
             .expect("call should succeed");
 
         assert_eq!(
@@ -699,7 +700,7 @@ mod tests {
         let selectors = vec![SeriesSelector::parse("region=us").unwrap()];
 
         let before = index
-            .stats_by_selectors(&selectors, Some("host"), 10)
+            .stats_by_selectors(&selectors, Some("host"), 10, &QueryBudget::unlimited())
             .expect("call should succeed");
         assert_eq!(before.series_count, 2);
         assert_eq!(
@@ -710,7 +711,7 @@ mod tests {
         index.mark_id_as_stale(doomed.id);
 
         let after = index
-            .stats_by_selectors(&selectors, Some("host"), 10)
+            .stats_by_selectors(&selectors, Some("host"), 10, &QueryBudget::unlimited())
             .expect("call should succeed");
 
         assert_eq!(
@@ -1157,7 +1158,8 @@ mod tests {
         const DB: i32 = 0x2e_03;
         const SWAPPED: i32 = 0x2e_04;
 
-        let plan = SeriesCursor::plan(DB, SeriesSelection::All, None).unwrap();
+        let plan =
+            SeriesCursor::plan(DB, SeriesSelection::All, None, &QueryBudget::unlimited()).unwrap();
         let generation = plan.generation();
         let series = create_series_from_metric_name(r#"latency{region="eu-west-1"}"#);
         get_db_index(DB).index_timeseries(&series, b"a");
@@ -1191,9 +1193,11 @@ mod tests {
     #[test]
     fn label_totals_agree_with_stats() {
         let index = totals_fixture();
-        let stats = index.stats_by_selectors(&[], None, usize::MAX).unwrap();
+        let stats = index
+            .stats_by_selectors(&[], None, usize::MAX, &QueryBudget::unlimited())
+            .unwrap();
         let totals = index
-            .label_totals_by_selectors(&[], true, &|| false)
+            .label_totals_by_selectors(&[], true, &QueryBudget::unlimited(), &|| false)
             .unwrap();
         assert_eq!(totals.series_count, stats.series_count);
         assert_eq!(totals.label_names.len(), stats.label_count);
@@ -1204,7 +1208,7 @@ mod tests {
         );
         assert!(
             index
-                .label_totals_by_selectors(&[], false, &|| false)
+                .label_totals_by_selectors(&[], false, &QueryBudget::unlimited(), &|| false)
                 .unwrap()
                 .pairs
                 .is_none()
@@ -1216,7 +1220,7 @@ mod tests {
         let index = totals_fixture();
         let selectors = [SeriesSelector::parse(r#"latency{region="nowhere"}"#).unwrap()];
         let totals = index
-            .label_totals_by_selectors(&selectors, true, &|| false)
+            .label_totals_by_selectors(&selectors, true, &QueryBudget::unlimited(), &|| false)
             .unwrap();
         assert_eq!((totals.series_count, totals.pair_count), (0, 0));
         assert!(totals.label_names.is_empty());
@@ -1232,10 +1236,12 @@ mod tests {
             let series = create_series_from_metric_name(&format!(r#"up{{host="h{i}"}}"#));
             index.index_timeseries(&series, format!("series-{i}").as_bytes());
         }
-        let census = index.label_census_by_selectors(&[], &|| true).unwrap();
+        let census = index
+            .label_census_by_selectors(&[], &QueryBudget::unlimited(), &|| true)
+            .unwrap();
         assert_eq!(census.series_count, 3);
         let totals = index
-            .label_totals_by_selectors(&[], false, &|| true)
+            .label_totals_by_selectors(&[], false, &QueryBudget::unlimited(), &|| true)
             .unwrap();
         assert_eq!(totals.pair_count, 4);
     }
@@ -1248,7 +1254,7 @@ mod tests {
             index.index_timeseries(&series, format!("series-{i}").as_bytes());
         }
         let totals = index
-            .label_totals_by_selectors(&[], true, &|| false)
+            .label_totals_by_selectors(&[], true, &QueryBudget::unlimited(), &|| false)
             .unwrap();
         assert_eq!(totals.pair_count, 51);
         assert_eq!(totals.label_names, ["__name__", "host"]);

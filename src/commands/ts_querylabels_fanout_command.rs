@@ -7,6 +7,7 @@ use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
 use crate::series::index::query_labels_distinct;
+use crate::series::query_budget::QueryBudget;
 use std::collections::BTreeSet;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
@@ -57,10 +58,13 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
             Some(req.label)
         };
 
+        let budget = QueryBudget::from_config();
         // No lock is taken here: the read takes it a batch at a time, giving it back between.
         let values = match subtype {
-            QueryLabelsSubtype::Labels => query_labels_distinct(ctx, &matchers, None)?,
-            QueryLabelsSubtype::Values => query_labels_distinct(ctx, &matchers, label.as_deref())?,
+            QueryLabelsSubtype::Labels => query_labels_distinct(ctx, &matchers, None, &budget)?,
+            QueryLabelsSubtype::Values => {
+                query_labels_distinct(ctx, &matchers, label.as_deref(), &budget)?
+            }
             QueryLabelsSubtype::Unspecified => return Err(invalid_subtype()),
         };
 

@@ -12,6 +12,7 @@ use crate::fanout::{
     refresh_cluster_map,
 };
 use crate::series::index::series_keys_by_selectors;
+use crate::series::query_budget::QueryBudget;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 /// Lists this node's fanout RPCs that still have remote shares outstanding, oldest first: one
@@ -149,7 +150,8 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
     // HASHTAG and LOCAL are accepted by the shared parser but meaningless here: this path
     // never fans out, so they are discarded.
     let (options, _tags, _local) = parse_query_index_command_args(args)?;
-    let mut keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range)?;
+    let budget = QueryBudget::from_config();
+    let mut keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range, &budget)?;
     keys.sort_unstable();
 
     reply_with_array(ctx, keys.len());
