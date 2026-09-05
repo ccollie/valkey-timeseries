@@ -17,15 +17,18 @@ use valkey_module::{
     Context, Status, VALKEYMODULE_POSTPONED_ARRAY_LEN, ValkeyResult, ValkeyValue, raw,
 };
 
-pub(super) fn reply_with_fanout_label(ctx: &Context, label: &FanoutLabel) {
-        raw::reply_with_null(ctx.ctx);
-    reply_label_ex(ctx, &label.name, value);
-pub(super) fn reply_with_fanout_labels(ctx: &Context, v: &[FanoutLabel]) {
-    reply_with_array(ctx, v.len());
-        reply_with_fanout_label(ctx, label);
-pub fn reply_with_fanout_sample(ctx: &Context, sample: &Option<FanoutSample>) {
-        reply_with_sample_ex(ctx, s.timestamp, s.value);
-        reply_with_array(ctx, 0);
+pub(super) fn reply_with_fanout_label<C: IntoRawCtx>(ctx: C, label: &FanoutLabel) {
+    let raw_ctx = ctx.into_raw();
+        raw::reply_with_null(raw_ctx);
+    reply_label_ex(raw_ctx, &label.name, value);
+pub(super) fn reply_with_fanout_labels<C: IntoRawCtx>(ctx: C, v: &[FanoutLabel]) {
+    let raw_ctx = ctx.into_raw();
+    reply_with_array(raw_ctx, v.len());
+        reply_with_fanout_label(raw_ctx, label);
+pub fn reply_with_fanout_sample<C: IntoRawCtx>(ctx: C, sample: &Option<FanoutSample>) {
+    let raw_ctx = ctx.into_raw();
+        reply_with_sample_ex(raw_ctx, s.timestamp, s.value);
+        reply_with_array(raw_ctx, 0);
 /// Reply-shape details for TS.MRANGE / TS.MREVRANGE that live in the request
 /// options rather than in the per-series results: the per-series aggregator
 /// names and the GROUPBY label/REDUCE name. RESP3 replies report these in
@@ -182,7 +185,7 @@ pub(super) fn reply_with_mget_rows<'a, T>(
         let (key, sample) = read(row, &mut labels);
         if ctx.is_resp3() {
             reply_with_slice(raw_ctx, key);
-        reply_with_map(ctx, values.len());
+        reply_with_map(raw_ctx, values.len());
             reply_with_array(raw_ctx, 2);
             reply_with_label_pairs_map(raw_ctx, &labels);
         } else {
@@ -196,8 +199,8 @@ pub(super) fn reply_with_mget_rows<'a, T>(
                 reply_with_array(raw_ctx, 0);
             }
         }
-    reply_with_array(ctx, values.len());
-        reply_with_mget_value(ctx, value);
+    reply_with_array(raw_ctx, values.len());
+        reply_with_mget_value(raw_ctx, value);
     }
     Ok(ValkeyValue::NoReply)
 }
@@ -226,13 +229,14 @@ fn reply_with_label_pairs(ctx: *mut raw::RedisModuleCtx, labels: &[(&str, &str)]
     for (name, value) in labels {
         if name.is_empty() {
             raw::reply_with_null(ctx);
-fn reply_with_fanout_labels_map(ctx: &Context, labels: &[FanoutLabel]) {
-    reply_with_map(ctx, named.clone().count());
-        reply_with_bulk_string(ctx, &label.name);
-            raw::reply_with_null(ctx.ctx);
+fn reply_with_fanout_labels_map<C: IntoRawCtx>(ctx: C, labels: &[FanoutLabel]) {
+    let raw_ctx = ctx.into_raw();
+    reply_with_map(raw_ctx, named.clone().count());
+        reply_with_bulk_string(raw_ctx, &label.name);
+            raw::reply_with_null(raw_ctx);
         } else {
             reply_label(ctx, name, value);
-            reply_with_bulk_string(ctx, &label.value);
+            reply_with_bulk_string(raw_ctx, &label.value);
         }
     }
 }
