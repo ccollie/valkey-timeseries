@@ -8,7 +8,6 @@ use crate::common::replies::{
     reply_with_samples, reply_with_slice,
 };
 use crate::common::{Sample, Timestamp};
-use crate::fanout::{FanoutTarget, client_allows_replica_fanout, compute_query_fanout_mode};
 use crate::series::chunks::ChunkOps;
 use crate::series::request_types::{MRangeOptions, MRangeSeriesResult, SeriesResultData};
 use valkey_module::{Context, ValkeyResult, ValkeyValue, raw};
@@ -252,17 +251,6 @@ fn reply_with_label_pairs_map(ctx: *mut raw::RedisModuleCtx, labels: &[(&str, &s
         } else {
             reply_with_bulk_string(ctx, value);
         }
-    }
-}
-
-pub(super) fn get_multi_command_targets(context: &Context, tags: &[String]) -> FanoutTarget {
-    if tags.is_empty() {
-        return compute_query_fanout_mode(context);
-    }
-    if client_allows_replica_fanout(context) {
-        FanoutTarget::HashTags(tags.to_vec())
-    } else {
-        FanoutTarget::HashTagsPrimary(tags.to_vec())
     }
 }
 
