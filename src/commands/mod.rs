@@ -44,7 +44,6 @@ mod outliers;
 mod ts_add;
 mod ts_addbulk;
 mod ts_alter;
-mod ts_asm_restore;
 mod ts_autocorrelation;
 mod ts_autoforecast;
 mod ts_backtest;
