@@ -2,12 +2,12 @@ use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers
 use super::fanout_codec::{QueryLabelsRequest, QueryLabelsSubtype, StringListResponse};
 use super::utils::get_multi_command_targets;
 use crate::commands::command_parser::QueryLabelsOptions;
+use crate::commands::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::common::replies::{ReplyContext, reply_with_string_set};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
 use crate::series::index::query_labels_distinct;
-use crate::series::query_budget::QueryBudget;
 use std::collections::BTreeSet;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
@@ -22,11 +22,14 @@ use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 pub struct QueryLabelsFanoutCommand {
     options: QueryLabelsOptions,
     values: BTreeSet<String>,
+    budget: FanoutBudget,
 }
 
 impl QueryLabelsFanoutCommand {
     pub fn new(options: QueryLabelsOptions) -> Self {
+        let budget = FanoutBudget::for_filters(&options.matchers);
         Self {
+            budget,
             options,
             values: BTreeSet::new(),
         }
@@ -51,6 +54,7 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
         if subtype == QueryLabelsSubtype::Unspecified {
             return Err(invalid_subtype());
         }
+        let share = req.budget;
         let matchers = deserialize_matchers_list(Some(req.filters))?;
         let label = if req.label.is_empty() {
             None
@@ -58,7 +62,7 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
             Some(req.label)
         };
 
-        let budget = QueryBudget::from_config();
+        let budget = budget_from_share(share, &matchers);
         // No lock is taken here: the read takes it a batch at a time, giving it back between.
         let values = match subtype {
             QueryLabelsSubtype::Labels => query_labels_distinct(ctx, &matchers, None, &budget)?,
@@ -70,6 +74,7 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
 
         Ok(StringListResponse {
             values: values.into_iter().collect(),
+            usage: Some(usage(&budget)),
         })
     }
 
@@ -88,10 +93,16 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
             label: self.options.label.clone().unwrap_or_default(),
             filters: serialize_matchers_list(&self.options.matchers)
                 .expect("serialize matchers list"),
+            budget: self.budget.share(),
         }
     }
 
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
+    }
+
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
+        self.budget.add_usage(resp.usage);
         for value in resp.values {
             self.values.insert(value);
         }
@@ -99,6 +110,9 @@ impl FanoutClientCommand for QueryLabelsFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if let Err(err) = self.budget.check() {
+            return ctx.reply(Err(err));
+        }
         reply_with_string_set(ctx, std::mem::take(&mut self.values))
     }
 }

@@ -1,8 +1,9 @@
 use super::fanout_codec;
 use super::fanout_codec::generated::{
-    CompressionType, GroupPartialSeries, MultiRangeRequest, MultiRangeResponse, SampleData,
-    SeriesRangeResponse,
+    CompressionType, GroupPartialSeries, MultiRangeRequest, MultiRangeResponse, QueryBudgetUsage,
+    SampleData, SeriesRangeResponse,
 };
+use super::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::aggregators::EmptyFillBounds;
 use crate::aggregators::{PartialReducer, PartialState};
 use crate::commands::utils::{
@@ -24,7 +25,6 @@ use crate::series::mrange::{
     process_mrange_group_partials, process_mrange_query, snapshot_shard_group_partials,
     snapshot_shard_mrange, sort_mrange_results,
 };
-use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::{
     MRangeOptions, MRangeSeriesResult, RangeGroupingOptions, SeriesResultData,
 };
@@ -49,6 +49,7 @@ pub struct MRangeFanoutCommand {
     /// and return partial states. Only for reducers that decompose into them; the others
     /// get per-series buckets, which the coordinator reduces.
     pushdown_group: bool,
+    budget: FanoutBudget,
 }
 
 /// Set the shard traversal order and transport limit together.
@@ -94,7 +95,9 @@ impl MRangeFanoutCommand {
             .grouping
             .as_ref()
             .is_some_and(|g| PartialReducer::for_config(&g.aggregation).is_some());
+        let budget = FanoutBudget::for_filters(&options.filters);
         Self {
+            budget,
             options,
             series: Vec::with_capacity(8),
             local_series: Vec::new(),
@@ -111,11 +114,17 @@ pub enum MRangeShare {
     /// The coordinator's own per-series results, handed over as decoded. They never leave
     /// the process, so encoding the samples and interning the labels would only be undone
     /// by the coordinator: about 8 ns a sample, measured.
-    Local(Vec<MRangeSeriesResult>),
+    Local {
+        series: Vec<MRangeSeriesResult>,
+        usage: QueryBudgetUsage,
+    },
 }
 
 /// Per-series results as the wire message a peer is sent.
-fn series_to_wire(series: Vec<MRangeSeriesResult>) -> ValkeyResult<MultiRangeResponse> {
+fn series_to_wire(
+    series: Vec<MRangeSeriesResult>,
+    usage: QueryBudgetUsage,
+) -> ValkeyResult<MultiRangeResponse> {
     let mut serialized: Vec<SeriesRangeResponse> = series
         .into_iter()
         .map(|x| x.try_into())
@@ -131,6 +140,7 @@ fn series_to_wire(series: Vec<MRangeSeriesResult>) -> ValkeyResult<MultiRangeRes
         group_partials: Vec::new(),
         symbol_table_names,
         symbol_table_values,
+        usage: Some(usage),
     })
 }
 
@@ -140,7 +150,7 @@ impl Serialized for MRangeShare {
             MRangeShare::Wire(response) => response.serialize(dest),
             // Not reached: only the coordinator's own share is `Local`, and that is never
             // serialized. Kept correct all the same.
-            MRangeShare::Local(series) => match series_to_wire(series.clone()) {
+            MRangeShare::Local { series, usage } => match series_to_wire(series.clone(), *usage) {
                 Ok(response) => response.serialize(dest),
                 Err(e) => log_warning(format!("mrange: local share not serializable: {e}")),
             },
@@ -169,9 +179,10 @@ impl FanoutClientCommand for MRangeFanoutCommand {
         req: MultiRangeRequest,
     ) -> ValkeyResult<MRangeShare> {
         let apply_group_reduce = req.apply_group_reduce;
+        let share = req.budget;
         let mut options: MRangeOptions = req.try_into()?;
         let limit = prepare_shard_range(&mut options);
-        let budget = QueryBudget::from_config_for_filters(&options.filters);
+        let budget = budget_from_share(share, &options.filters);
 
         if apply_group_reduce && options.grouping.is_some() {
             // GROUPBY/REDUCE push-down: pre-reduce local group members per
@@ -198,6 +209,7 @@ impl FanoutClientCommand for MRangeFanoutCommand {
                 // No `series` in this branch, so nothing to intern.
                 symbol_table_names: Vec::new(),
                 symbol_table_values: Vec::new(),
+                usage: Some(usage(&budget)),
             }));
         }
 
@@ -232,9 +244,12 @@ impl FanoutClientCommand for MRangeFanoutCommand {
         };
 
         if ctx.is_local_share() {
-            return Ok(MRangeShare::Local(series));
+            return Ok(MRangeShare::Local {
+                series,
+                usage: usage(&budget),
+            });
         }
-        series_to_wire(series).map(MRangeShare::Wire)
+        series_to_wire(series, usage(&budget)).map(MRangeShare::Wire)
     }
 
     fn get_targets(&self, ctx: &Context) -> FanoutTarget {
@@ -244,13 +259,22 @@ impl FanoutClientCommand for MRangeFanoutCommand {
     fn generate_request(&self) -> MultiRangeRequest {
         let mut request = serialize_request(&self.options);
         request.apply_group_reduce = self.pushdown_group;
+        request.budget = self.budget.share();
         request
+    }
+
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
         match resp {
-            MRangeShare::Wire(resp) => self.ingest_response(resp).map_err(Into::into),
-            MRangeShare::Local(series) => {
+            MRangeShare::Wire(resp) => {
+                self.budget.add_usage(resp.usage);
+                self.ingest_response(resp).map_err(Into::into)
+            }
+            MRangeShare::Local { series, usage } => {
+                self.budget.add_usage(Some(usage));
                 self.ingest_local(series);
                 Ok(())
             }
@@ -264,6 +288,9 @@ impl FanoutClientCommand for MRangeFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if let Err(err) = self.budget.check() {
+            return ctx.reply(Err(err));
+        }
         self.options.range.latest = false;
         self.options.range.timestamp_filter = None;
         self.options.range.value_filter = None;
@@ -2126,6 +2153,7 @@ mod tests {
             group_partials: Vec::new(),
             symbol_table_names,
             symbol_table_values,
+            usage: None,
         };
 
         let mut cmd = MRangeFanoutCommand::default();
@@ -2208,6 +2236,7 @@ mod tests {
             group_partials: Vec::new(),
             symbol_table_names: Vec::new(),
             symbol_table_values: vec!["us-east-1".into()],
+            usage: None,
         };
 
         let mut cmd = MRangeFanoutCommand::default();
@@ -2240,6 +2269,7 @@ mod tests {
             // No symbol table and no refs: labels carried directly.
             symbol_table_names: Vec::new(),
             symbol_table_values: Vec::new(),
+            usage: None,
         };
 
         let mut cmd = MRangeFanoutCommand::default();
@@ -2265,6 +2295,7 @@ mod tests {
             group_partials: Vec::new(),
             symbol_table_names,
             symbol_table_values,
+            usage: None,
         };
 
         let mut cmd = MRangeFanoutCommand::default();
@@ -2380,7 +2411,8 @@ mod tests {
                                 ..Default::default()
                             };
                             let (local, wire) = shard_results.split_at(local_count);
-                            let wire = series_to_wire(wire.to_vec()).unwrap();
+                            let wire =
+                                series_to_wire(wire.to_vec(), QueryBudgetUsage::default()).unwrap();
                             command.ingest_response(wire).unwrap();
                             command.ingest_local(local.to_vec());
                             let series = std::mem::take(&mut command.series);
@@ -2408,9 +2440,15 @@ mod tests {
         let data = samples(&[(0, 1.0), (10, 3.0)]);
         let series = vec![series_result("a", Some("us"), data)];
         let mut local = Vec::new();
-        MRangeShare::Local(series.clone()).serialize(&mut local);
+        MRangeShare::Local {
+            series: series.clone(),
+            usage: QueryBudgetUsage::default(),
+        }
+        .serialize(&mut local);
         let mut wire = Vec::new();
-        series_to_wire(series).unwrap().serialize(&mut wire);
+        series_to_wire(series, QueryBudgetUsage::default())
+            .unwrap()
+            .serialize(&mut wire);
         assert_eq!(local, wire);
         assert!(matches!(
             MRangeShare::deserialize(&local),

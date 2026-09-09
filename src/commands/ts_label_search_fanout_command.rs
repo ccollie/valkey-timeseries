@@ -2,6 +2,7 @@ use super::fanout_codec::generated::{
     LabelResultsSortOrder, LabelSearchRequest, LabelSearchResponse,
 };
 use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use crate::commands::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::commands::fanout_codec::{
     LabelSearchAlgorithm, LabelSearchResult as FanoutLabelSearchResult, LabelSearchType,
 };
@@ -18,7 +19,6 @@ use crate::series::index::{
     LabelSearchResult as IndexLabelSearchResult, ResumePoint, SEARCH_RESULT_LIMIT_MAX, SearchHints,
     SearchResultOrdering, apply_search_hints,
 };
-use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MatchFilterOptions;
 use ahash::AHashMap;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
@@ -30,12 +30,15 @@ pub struct LabelSearchFanoutCommand {
     /// Each value's score (the first shard's) and its cardinality summed over shards.
     result_map: AHashMap<String, (f64, usize)>,
     has_more: bool,
+    budget: FanoutBudget,
 }
 
 impl LabelSearchFanoutCommand {
     pub fn new(args: LabelNameSearchArgs) -> ValkeyResult<Self> {
         let limit = args.get_limit();
+        let budget = FanoutBudget::for_filters(&args.series_filter.matchers);
         Ok(Self {
+            budget,
             args,
             limit,
             has_more: false,
@@ -66,6 +69,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
         let search_type = LabelSearchType::try_from(req.request_type)
             .map_err(|_| ValkeyError::Str("TSDB: invalid label search request type"))?;
 
+        let share = req.budget;
         let matchers = deserialize_matchers_list(Some(req.filters))?;
 
         let wire_algorithm: LabelSearchAlgorithm = req.algorithm.try_into().map_err(|_| {
@@ -148,11 +152,12 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
 
         // Not under one lock hold: the search takes the lock a batch of matched series at a
         // time, so a broad selector does not stall the main thread for the whole read.
-        let budget = QueryBudget::from_config();
+        let budget = budget_from_share(share, &parsed.series_filter.matchers);
         let results = process_label_search_request(ctx, &parsed, &budget)?;
 
         Ok(LabelSearchResponse {
             has_more: results.has_more,
+            usage: Some(usage(&budget)),
             results: results
                 .into_iter()
                 .map(|r| FanoutLabelSearchResult {
@@ -215,7 +220,12 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
                 .as_ref()
                 .filter(|_| self.args.sort_order == SearchResultOrdering::ScoreDesc)
                 .map(|r| r.score),
+            budget: self.budget.share(),
         }
+    }
+
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
     }
 
     fn get_targets(&self, ctx: &Context) -> FanoutTarget {
@@ -223,6 +233,7 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
+        self.budget.add_usage(resp.usage);
         for r in resp.results {
             let cardinality = r.cardinality as usize;
             match self.result_map.get_mut(&r.value) {
@@ -239,6 +250,9 @@ impl FanoutClientCommand for LabelSearchFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if let Err(err) = self.budget.check() {
+            return ctx.reply(Err(err));
+        }
         let map = std::mem::take(&mut self.result_map);
         let values = map
             .into_iter()

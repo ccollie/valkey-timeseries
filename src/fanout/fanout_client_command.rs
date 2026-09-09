@@ -39,6 +39,9 @@ pub trait FanoutClientCommand: Default + Send + 'static {
 
     fn generate_request(&self) -> Self::Request;
 
+    /// See [`FanoutCommand::set_target_count`].
+    fn set_target_count(&mut self, _target_count: usize) {}
+
     fn on_response(&mut self, resp: Self::Response, target: &NodeInfo) -> FanoutCommandResult;
 
     /// NOTE: Use the provided `ReplyContext` reply helpers. This runs on the main thread,
@@ -193,6 +196,10 @@ impl<T: FanoutClientCommand> FanoutCommand for T {
     fn generate_request(&self) -> Self::Request {
         // Fully-qualified to avoid infinite recursion
         FanoutClientCommand::generate_request(self)
+    }
+
+    fn set_target_count(&mut self, target_count: usize) {
+        FanoutClientCommand::set_target_count(self, target_count)
     }
 
     fn on_response(&mut self, resp: Self::Response, target: &NodeInfo) -> FanoutCommandResult {

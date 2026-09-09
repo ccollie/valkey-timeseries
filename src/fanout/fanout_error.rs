@@ -64,12 +64,18 @@ pub enum ErrorKind {
     /// invalid message.
     DatabaseSwapped = 13,
 
+    /// A node rejected its share because the query exceeded one of its resource limits
+    /// (`ts-max-matched-series`, `ts-max-query-samples`, `ts-query-scan-budget`,
+    /// `ts-query-timeout-ms`). The message names the limit and both numbers. A peer too old to
+    /// know this kind reports it as an invalid message.
+    QueryLimit = 14,
+
     Custom = 255,
 }
 
 impl ErrorKind {
     /// Every kind, in the order `TS._DEBUG METRICS fanout` reports `fanout_errors_<kind>_total`.
-    pub(crate) const ALL: [ErrorKind; 15] = [
+    pub(crate) const ALL: [ErrorKind; 16] = [
         ErrorKind::InvalidMessage,
         ErrorKind::NodeUnreachable,
         ErrorKind::Timeout,
@@ -84,6 +90,7 @@ impl ErrorKind {
         ErrorKind::InvalidDb,
         ErrorKind::Busy,
         ErrorKind::DatabaseSwapped,
+        ErrorKind::QueryLimit,
         ErrorKind::Custom,
     ];
 
@@ -105,7 +112,8 @@ impl ErrorKind {
             ErrorKind::InvalidDb => 11,
             ErrorKind::Busy => 12,
             ErrorKind::DatabaseSwapped => 13,
-            ErrorKind::Custom => 14,
+            ErrorKind::QueryLimit => 14,
+            ErrorKind::Custom => 15,
         }
     }
 
@@ -126,6 +134,7 @@ impl ErrorKind {
             ErrorKind::InvalidDb => "invalid_db",
             ErrorKind::Busy => "busy",
             ErrorKind::DatabaseSwapped => "database_swapped",
+            ErrorKind::QueryLimit => "query_limit",
             ErrorKind::Custom => "custom",
         }
     }
@@ -146,6 +155,9 @@ pub(super) const CLUSTER_MAP_MISMATCH_ERROR: &str =
     "A multi-shard command failed because the cluster topology has changed";
 pub(super) const UNSUPPORTED_FEATURES_ERROR: &str = "A multi-shard command failed because a peer requires fanout features this node does not support";
 pub(super) const INVALID_DB_ERROR: &str = "Invalid database";
+/// Prefix of every `QueryBudget` breach message. The limit and the observed value follow it, so
+/// these are matched by prefix rather than by equality.
+pub(super) const QUERY_LIMIT_ERROR_PREFIX: &str = "TSDB: query exceeded ts-";
 pub(super) const BUSY_ERROR: &str =
     "A multi-shard command failed because a node has too many fanout requests queued; retry later";
 
@@ -161,6 +173,7 @@ impl ErrorKind {
                 | Self::Permissions
                 | Self::Busy
                 | Self::DatabaseSwapped
+                | Self::QueryLimit
                 | Self::Timeout
         )
     }
@@ -181,6 +194,7 @@ impl ErrorKind {
             Self::InvalidDb => INVALID_DB_ERROR,
             Self::Busy => BUSY_ERROR,
             Self::DatabaseSwapped => error_consts::DATABASE_SWAPPED_DURING_READ,
+            Self::QueryLimit => "Query resource limit exceeded",
             Self::Custom => "Custom error",
         }
     }
@@ -281,6 +295,7 @@ impl TryFrom<u8> for ErrorKind {
             11 => Ok(ErrorKind::InvalidDb),
             12 => Ok(ErrorKind::Busy),
             13 => Ok(ErrorKind::DatabaseSwapped),
+            14 => Ok(ErrorKind::QueryLimit),
             255 => Ok(ErrorKind::Custom),
             _ => {
                 let msg = format!("Invalid error kind: {value}");
@@ -389,6 +404,10 @@ fn convert_from_string(err: &str) -> FanoutError {
         | error_consts::ACL_USER_NAME_NOT_UTF8
         | error_consts::DB_PERMISSION_ERROR => FanoutError {
             kind: ErrorKind::Permissions,
+            message: err.to_string(),
+        },
+        _ if err.starts_with(QUERY_LIMIT_ERROR_PREFIX) => FanoutError {
+            kind: ErrorKind::QueryLimit,
             message: err.to_string(),
         },
         _ => FanoutError::custom(err.to_string()),
@@ -556,6 +575,7 @@ mod tests {
             ErrorKind::InvalidDb,
             ErrorKind::Busy,
             ErrorKind::DatabaseSwapped,
+            ErrorKind::QueryLimit,
             ErrorKind::Custom,
         ];
 
@@ -596,7 +616,7 @@ mod tests {
     /// not `Permissions`.
     #[test]
     fn test_unknown_kind_keeps_message() {
-        for kind in [14, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
+        for kind in [15, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
             let error = FanoutError::deserialize(&encode_raw_error(kind, b"text")).unwrap();
             assert_eq!(error.kind, ErrorKind::InvalidMessage, "kind {kind}");
             assert_eq!(error.message, "text");
@@ -754,6 +774,38 @@ mod tests {
         assert_eq!(ErrorKind::InvalidDb as u8, 11);
         assert_eq!(ErrorKind::Busy as u8, 12);
         assert_eq!(ErrorKind::DatabaseSwapped as u8, 13);
+        assert_eq!(ErrorKind::QueryLimit as u8, 14);
         assert_eq!(ErrorKind::Custom as u8, 255);
+    }
+
+    /// A budget breach carries its limit and observed value inline, so it is the one entry
+    /// classified by prefix. Getting this wrong is invisible in a unit test of the budget
+    /// itself: the shard still rejects, but the coordinator replaces the message with
+    /// "Internal error in fanout operation", and the operator loses the only two numbers
+    /// that say whether to fix the query or raise the limit.
+    #[test]
+    fn query_limit_errors_are_classified_and_keep_their_message() {
+        for msg in [
+            "TSDB: query exceeded ts-max-matched-series (limit 100000, matched 412873)",
+            "TSDB: query exceeded ts-query-scan-budget (limit 10, examined 11)",
+            "TSDB: query exceeded ts-query-timeout-ms (limit 50ms, elapsed 91ms)",
+        ] {
+            let err = convert_from_string(msg);
+            assert_eq!(err.kind, ErrorKind::QueryLimit, "{msg}");
+            assert_eq!(err.message, msg, "the numbers must survive classification");
+        }
+
+        // The round trip a real shard error takes: FanoutError -> ValkeyError -> FanoutError.
+        // `valkey_module` prefixes "ERR ", which is stripped before classifying.
+        let err = convert_from_string(
+            "ERR TSDB: query exceeded ts-max-query-samples (limit 5, materialized 9)",
+        );
+        assert_eq!(err.kind, ErrorKind::QueryLimit);
+
+        // Not every TSDB error is a budget breach.
+        assert_eq!(
+            convert_from_string("TSDB: invalid filter").kind,
+            ErrorKind::Custom
+        );
     }
 }

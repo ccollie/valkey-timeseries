@@ -5,16 +5,27 @@ package valkey_timeseries.fanout.v1;
 import "v1/common.proto";
 import "v1/filters.proto";
 
+// One node's share of the coordinator's query limits (`ts-max-matched-series` and friends).
+// In the counts, 0 means unlimited. A request without one is bounded by the node's own limits.
+message QueryBudgetShare {
+  uint64 max_matched_series = 1;
+  uint64 max_samples = 2;
+  uint64 scan_budget = 3;
+  optional uint64 deadline_remaining_ms = 4;
+}
+
 message MultiGetRequest {
   bool with_labels = 1;
   repeated string selected_labels = 2;
   repeated SeriesSelector filters = 3;
   bool latest = 4;
+  QueryBudgetShare budget = 5;
 }
 
 message MDelRequest {
   DateRange range = 1;
   repeated SeriesSelector filters = 2;
+  QueryBudgetShare budget = 3;
 }
 
 // FILTER_BY_TS. A message rather than a bare `repeated` field so its presence survives the wire:
@@ -37,6 +48,7 @@ message RangeRequest {
 message MetaQueryRequest {
   MetaDateRangeFilter range = 1;
   repeated SeriesSelector filters = 2;
+  QueryBudgetShare budget = 3;
 }
 
 enum QueryLabelsSubtype {
@@ -49,6 +61,7 @@ message QueryLabelsRequest {
   QueryLabelsSubtype subtype = 1;
   string label = 2;
   repeated SeriesSelector filters = 3;
+  QueryBudgetShare budget = 4;
 }
 
 enum LabelSearchType {
@@ -94,10 +107,12 @@ message LabelSearchRequest {
   // resume_score is its score, under LABEL_RESULTS_SORT_ORDER_SCORE_DESC only.
   optional string resume_after = 12;
   optional double resume_score = 13;
+  QueryBudgetShare budget = 14;
 }
 
 message StatsRequest {
   repeated SeriesSelector filters = 1;
+  QueryBudgetShare budget = 2;
 }
 
 // TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
@@ -106,6 +121,7 @@ message LabelTotalsRequest {
   // The caller may not read every key: send only the series count. Set only
   // without filters; a shard gates anything else on all-keys read access.
   bool series_only = 2;
+  QueryBudgetShare budget = 3;
 }
 
 message MultiRangeRequest {
@@ -124,6 +140,7 @@ message MultiRangeRequest {
   // The coordinator re-applies the filter, which coordinator-side processing
   // could otherwise undo.
   bool exclude_empty = 8;
+  QueryBudgetShare budget = 9;
 }
 // TS._DEBUG STRINGPOOLSTATS: each shard reports its own interning pool, which
 // is process-wide (not per database) and holds no keys, so there is nothing to

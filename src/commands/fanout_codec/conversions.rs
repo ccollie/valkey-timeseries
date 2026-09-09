@@ -680,6 +680,8 @@ impl TryFrom<&MRangeOptions> for MultiRangeRequest {
             is_reverse: value.is_reverse,
             apply_group_reduce: false,
             exclude_empty: value.exclude_empty,
+            // Set by `generate_request`, once the number of shards is known.
+            budget: None,
         })
     }
 }
@@ -704,6 +706,8 @@ impl TryFrom<MRangeOptions> for MultiRangeRequest {
             is_reverse: value.is_reverse,
             apply_group_reduce: false,
             exclude_empty: value.exclude_empty,
+            // Set by `generate_request`, once the number of shards is known.
+            budget: None,
         })
     }
 }

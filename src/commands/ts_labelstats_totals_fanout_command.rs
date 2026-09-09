@@ -1,6 +1,7 @@
 use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
 use super::fanout_codec::generated::{LabelTotalsRequest, LabelTotalsResponse};
 use crate::commands::command_parser::LabelStatsOptions;
+use crate::commands::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::commands::ts_labelstats::reply_with_label_totals;
 use crate::commands::utils::get_multi_command_targets;
 use crate::common::acl::check_metadata_permissions;
@@ -9,7 +10,6 @@ use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
 use crate::series::index::{LabelTotals, PAIR_SKETCH_LG_K, read_db_index};
-use crate::series::query_budget::QueryBudget;
 use ahash::AHashSet;
 use datasketches::cpc::{CpcSketch, CpcUnion, CpcWrapper};
 use valkey_module::{Context, Status, ValkeyResult};
@@ -28,11 +28,14 @@ pub struct LabelTotalsFanoutCommand {
     /// The largest and the summed shard pair counts: the bounds of the distinct pair total.
     max_pairs: u64,
     sum_pairs: u64,
+    budget: FanoutBudget,
 }
 
 impl LabelTotalsFanoutCommand {
     pub fn new(options: LabelStatsOptions, series_only: bool) -> Self {
+        let budget = FanoutBudget::for_filters(&options.filters);
         Self {
+            budget,
             options,
             series_only,
             series_count: 0,
@@ -122,6 +125,7 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
         ctx: &FanoutContext,
         req: LabelTotalsRequest,
     ) -> ValkeyResult<LabelTotalsResponse> {
+        let share = req.budget;
         let matchers = deserialize_matchers_list(Some(req.filters))?;
         let series_only = req.series_only && matchers.is_empty();
         {
@@ -141,10 +145,12 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
                 ..Default::default()
             });
         }
-        let budget = QueryBudget::from_config();
+        let budget = budget_from_share(share, &matchers);
         let totals =
             index.label_totals_by_selectors(&matchers, true, &budget, &|| ctx.expired())?;
-        Ok(totals.into())
+        let mut response: LabelTotalsResponse = totals.into();
+        response.usage = Some(usage(&budget));
+        Ok(response)
     }
 
     fn generate_request(&self) -> LabelTotalsRequest {
@@ -152,7 +158,12 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
             filters: serialize_matchers_list(&self.options.filters)
                 .expect("serialize matchers list"),
             series_only: self.series_only,
+            budget: self.budget.share(),
         }
+    }
+
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
     }
 
     fn get_targets(&self, ctx: &Context) -> FanoutTarget {
@@ -160,6 +171,7 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
+        self.budget.add_usage(resp.usage);
         self.series_count = self.series_count.saturating_add(resp.series_count);
         if self.series_only {
             return Ok(());
@@ -176,6 +188,9 @@ impl FanoutClientCommand for LabelTotalsFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if let Err(err) = self.budget.check() {
+            return ctx.reply(Err(err));
+        }
         if self.series_only {
             reply_with_label_totals(ctx, self.series_count, None, false);
             return Status::Ok;
@@ -193,6 +208,7 @@ impl From<LabelTotals> for LabelTotalsResponse {
             label_names: totals.label_names,
             pair_count: totals.pair_count,
             pairs_sketch: totals.pairs.map(|s| s.serialize()).unwrap_or_default(),
+            usage: None,
         }
     }
 }
@@ -229,6 +245,7 @@ mod tests {
             label_names: names.iter().map(|n| n.to_string()).collect(),
             pair_count: pairs.len() as u64,
             pairs_sketch: sketch.serialize(),
+            usage: None,
         }
     }
 

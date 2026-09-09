@@ -4,6 +4,13 @@ package valkey_timeseries.fanout.v1;
 
 import "v1/common.proto";
 
+// What a node's share of a query consumed. The coordinator checks the summed figures against
+// the undivided limits.
+message QueryBudgetUsage {
+  uint64 matched_series = 1;
+  uint64 samples = 2;
+}
+
 message MGetValue {
   // Key names are binary-safe in Valkey (an interior NUL or a non-UTF-8 byte is
   // legal), so this is `bytes`, not `string`: proto3 `string` requires valid
@@ -33,10 +40,12 @@ message SeriesRangeResponse {
 
 message MultiGetResponse {
   repeated MGetValue values = 1;
+  QueryBudgetUsage usage = 2;
 }
 
 message CountResponse {
   uint64 count = 1;
+  QueryBudgetUsage usage = 2;
 }
 
 message ReducePartialState {
@@ -63,16 +72,19 @@ message MultiRangeResponse {
   // whenever `series` carries any labels; empty otherwise.
   repeated string symbol_table_names = 3;
   repeated string symbol_table_values = 4;
+  QueryBudgetUsage usage = 5;
 }
 
 // QUERYINDEX returns key names verbatim, including invalid UTF-8 and interior NULs.
 message KeyListResponse {
   repeated bytes keys = 1;
+  QueryBudgetUsage usage = 2;
 }
 
 // QUERYLABELS returns UTF-8 label names or values.
 message StringListResponse {
   repeated string values = 1;
+  QueryBudgetUsage usage = 2;
 }
 
 message LabelSearchResult {
@@ -84,6 +96,7 @@ message LabelSearchResult {
 message LabelSearchResponse {
   repeated LabelSearchResult results = 1;
   bool has_more = 2;
+  QueryBudgetUsage usage = 3;
 }
 
 // How many of a shard's matching series carry one value of a label.
@@ -104,6 +117,7 @@ message LabelValueCounts {
 message StatsResponse {
   uint64 series_count = 1;
   repeated LabelValueCounts labels = 2;
+  QueryBudgetUsage usage = 3;
 }
 
 // A shard's label totals. pairs_sketch is an Apache DataSketches CPC sketch
@@ -114,6 +128,7 @@ message LabelTotalsResponse {
   repeated string label_names = 2;
   uint64 pair_count = 3;
   bytes pairs_sketch = 4;
+  QueryBudgetUsage usage = 5;
 }
 // One bucket of a node's interning pool. `key` is the bucket's grouping value —
 // the external reference count or the string length — and is unused for the

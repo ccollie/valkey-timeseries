@@ -1,5 +1,6 @@
 use super::fanout_codec::generated::{MGetValue, MultiGetRequest, MultiGetResponse};
 use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use crate::commands::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::commands::read_mget_values;
 use crate::commands::utils::{get_multi_command_targets, reply_with_mget_values};
 use crate::common::logging::log_error;
@@ -7,7 +8,6 @@ use crate::common::replies::ReplyContext;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
-use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MGetRequest;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
@@ -15,11 +15,14 @@ use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 pub struct MGetFanoutCommand {
     options: MGetRequest,
     series: Vec<MGetValue>,
+    budget: FanoutBudget,
 }
 
 impl MGetFanoutCommand {
     pub fn new(options: MGetRequest) -> Self {
+        let budget = FanoutBudget::for_filters(&options.filters);
         Self {
+            budget,
             options,
             series: Vec::new(),
         }
@@ -44,6 +47,7 @@ impl FanoutClientCommand for MGetFanoutCommand {
         ctx: &FanoutContext,
         req: MultiGetRequest,
     ) -> ValkeyResult<MultiGetResponse> {
+        let share = req.budget;
         let filters = deserialize_matchers_list(Some(req.filters))
             .map_err(|_e| ValkeyError::Str(error_consts::COMMAND_DESERIALIZATION_ERROR))?;
 
@@ -56,9 +60,10 @@ impl FanoutClientCommand for MGetFanoutCommand {
             local: false,
         };
 
-        let budget = QueryBudget::from_config_for_filters(&mreq.filters);
+        let budget = budget_from_share(share, &mreq.filters);
         Ok(MultiGetResponse {
             values: read_mget_values(ctx, mreq, &budget)?,
+            usage: Some(usage(&budget)),
         })
     }
 
@@ -70,15 +75,24 @@ impl FanoutClientCommand for MGetFanoutCommand {
             filters,
             selected_labels: self.options.selected_labels.clone(),
             latest: self.options.latest,
+            budget: self.budget.share(),
         }
     }
 
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
+    }
+
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
+        self.budget.add_usage(resp.usage);
         self.series.extend(resp.values);
         Ok(())
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if let Err(err) = self.budget.check() {
+            return ctx.reply(Err(err));
+        }
         match reply_with_mget_values(ctx, &self.series) {
             Ok(_) => Status::Ok,
             Err(e) => {

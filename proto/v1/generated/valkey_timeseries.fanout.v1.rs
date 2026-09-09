@@ -505,6 +505,19 @@ impl MatcherOpType {
         }
     }
 }
+/// One node's share of the coordinator's query limits (`ts-max-matched-series` and friends).
+/// In the counts, 0 means unlimited. A request without one is bounded by the node's own limits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryBudgetShare {
+    #[prost(uint64, tag = "1")]
+    pub max_matched_series: u64,
+    #[prost(uint64, tag = "2")]
+    pub max_samples: u64,
+    #[prost(uint64, tag = "3")]
+    pub scan_budget: u64,
+    #[prost(uint64, optional, tag = "4")]
+    pub deadline_remaining_ms: ::core::option::Option<u64>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MultiGetRequest {
     #[prost(bool, tag = "1")]
@@ -515,6 +528,8 @@ pub struct MultiGetRequest {
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
     #[prost(bool, tag = "4")]
     pub latest: bool,
+    #[prost(message, optional, tag = "5")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MDelRequest {
@@ -522,6 +537,8 @@ pub struct MDelRequest {
     pub range: ::core::option::Option<DateRange>,
     #[prost(message, repeated, tag = "2")]
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(message, optional, tag = "3")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 /// FILTER_BY_TS. A message rather than a bare `repeated` field so its presence survives the wire:
 /// an empty list means "match nothing", while an absent one means "no filter". It carries every
@@ -553,6 +570,8 @@ pub struct MetaQueryRequest {
     pub range: ::core::option::Option<MetaDateRangeFilter>,
     #[prost(message, repeated, tag = "2")]
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(message, optional, tag = "3")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QueryLabelsRequest {
@@ -562,6 +581,8 @@ pub struct QueryLabelsRequest {
     pub label: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(message, optional, tag = "4")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LabelSearchRequest {
@@ -595,11 +616,15 @@ pub struct LabelSearchRequest {
     pub resume_after: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(double, optional, tag = "13")]
     pub resume_score: ::core::option::Option<f64>,
+    #[prost(message, optional, tag = "14")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StatsRequest {
     #[prost(message, repeated, tag = "1")]
     pub filters: ::prost::alloc::vec::Vec<SeriesSelector>,
+    #[prost(message, optional, tag = "2")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 /// TS.LABELSTATS TOTALS: the distinct totals only, no ranked lists.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -610,6 +635,8 @@ pub struct LabelTotalsRequest {
     /// without filters; a shard gates anything else on all-keys read access.
     #[prost(bool, tag = "2")]
     pub series_only: bool,
+    #[prost(message, optional, tag = "3")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MultiRangeRequest {
@@ -636,6 +663,8 @@ pub struct MultiRangeRequest {
     /// could otherwise undo.
     #[prost(bool, tag = "8")]
     pub exclude_empty: bool,
+    #[prost(message, optional, tag = "9")]
+    pub budget: ::core::option::Option<QueryBudgetShare>,
 }
 /// TS._DEBUG STRINGPOOLSTATS: each shard reports its own interning pool, which
 /// is process-wide (not per database) and holds no keys, so there is nothing to
@@ -807,6 +836,15 @@ impl LabelResultsSortOrder {
         }
     }
 }
+/// What a node's share of a query consumed. The coordinator checks the summed figures against
+/// the undivided limits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryBudgetUsage {
+    #[prost(uint64, tag = "1")]
+    pub matched_series: u64,
+    #[prost(uint64, tag = "2")]
+    pub samples: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MGetValue {
     /// Key names are binary-safe in Valkey (an interior NUL or a non-UTF-8 byte is
@@ -847,11 +885,15 @@ pub struct SeriesRangeResponse {
 pub struct MultiGetResponse {
     #[prost(message, repeated, tag = "1")]
     pub values: ::prost::alloc::vec::Vec<MGetValue>,
+    #[prost(message, optional, tag = "2")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CountResponse {
     #[prost(uint64, tag = "1")]
     pub count: u64,
+    #[prost(message, optional, tag = "2")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReducePartialState {
@@ -890,18 +932,24 @@ pub struct MultiRangeResponse {
     pub symbol_table_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "4")]
     pub symbol_table_values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "5")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 /// QUERYINDEX returns key names verbatim, including invalid UTF-8 and interior NULs.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KeyListResponse {
     #[prost(bytes = "vec", repeated, tag = "1")]
     pub keys: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    #[prost(message, optional, tag = "2")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 /// QUERYLABELS returns UTF-8 label names or values.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StringListResponse {
     #[prost(string, repeated, tag = "1")]
     pub values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "2")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LabelSearchResult {
@@ -918,6 +966,8 @@ pub struct LabelSearchResponse {
     pub results: ::prost::alloc::vec::Vec<LabelSearchResult>,
     #[prost(bool, tag = "2")]
     pub has_more: bool,
+    #[prost(message, optional, tag = "3")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 /// How many of a shard's matching series carry one value of a label.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -944,6 +994,8 @@ pub struct StatsResponse {
     pub series_count: u64,
     #[prost(message, repeated, tag = "2")]
     pub labels: ::prost::alloc::vec::Vec<LabelValueCounts>,
+    #[prost(message, optional, tag = "3")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 /// A shard's label totals. pairs_sketch is an Apache DataSketches CPC sketch
 /// (lg_k 11, default seed) of the shard's name=value pairs; pair_count is their
@@ -958,6 +1010,8 @@ pub struct LabelTotalsResponse {
     pub pair_count: u64,
     #[prost(bytes = "vec", tag = "4")]
     pub pairs_sketch: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    pub usage: ::core::option::Option<QueryBudgetUsage>,
 }
 /// One bucket of a node's interning pool. `key` is the bucket's grouping value —
 /// the external reference count or the string length — and is unused for the

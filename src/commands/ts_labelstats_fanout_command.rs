@@ -2,6 +2,7 @@ use super::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers
 use super::fanout_codec::generated::{LabelValueCounts, StatsRequest, StatsResponse, ValueCount};
 use crate::commands::DEFAULT_STATS_RESULTS_LIMIT;
 use crate::commands::command_parser::LabelStatsOptions;
+use crate::commands::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::commands::ts_labelstats::reply_with_postings_stats;
 use crate::commands::utils::get_multi_command_targets;
 use crate::common::acl::check_metadata_permissions;
@@ -10,7 +11,6 @@ use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };
 use crate::series::index::{LabelCensus, PostingsStats, StatsBuilder, read_db_index};
-use crate::series::query_budget::QueryBudget;
 use ahash::AHashMap;
 use std::default::Default;
 use valkey_module::{Context, Status, ValkeyResult};
@@ -26,6 +26,7 @@ struct StatsResults {
 pub struct LabelStatsFanoutCommand {
     options: LabelStatsOptions,
     state: StatsResults,
+    budget: FanoutBudget,
 }
 
 impl LabelStatsFanoutCommand {
@@ -35,7 +36,9 @@ impl LabelStatsFanoutCommand {
             options.limit = DEFAULT_STATS_RESULTS_LIMIT;
         }
 
+        let budget = FanoutBudget::for_filters(&options.filters);
         Self {
+            budget,
             options,
             state: StatsResults::default(),
         }
@@ -62,6 +65,7 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
     }
 
     fn get_local_response(ctx: &FanoutContext, req: StatsRequest) -> ValkeyResult<StatsResponse> {
+        let share = req.budget;
         let matchers = deserialize_matchers_list(Some(req.filters))?;
 
         {
@@ -76,18 +80,25 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
         // global one (a value second everywhere can win overall), so the coordinator ranks after
         // summing. That makes the reply linear in the shard's distinct label-value pairs; a
         // high-cardinality label (a per-series `host` or `uid`) costs about one value per series.
-        let budget = QueryBudget::from_config();
+        let budget = budget_from_share(share, &matchers);
         let census =
             read_db_index(ctx.db())
                 .label_census_by_selectors(&matchers, &budget, &|| ctx.expired())?;
-        Ok(census.into())
+        let mut response: StatsResponse = census.into();
+        response.usage = Some(usage(&budget));
+        Ok(response)
     }
 
     fn generate_request(&self) -> StatsRequest {
         StatsRequest {
             filters: serialize_matchers_list(&self.options.filters)
                 .expect("serialize matchers list"),
+            budget: self.budget.share(),
         }
+    }
+
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
     }
 
     fn get_targets(&self, ctx: &Context) -> FanoutTarget {
@@ -95,6 +106,7 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
+        self.budget.add_usage(resp.usage);
         let state = &mut self.state;
         state.series_count = state.series_count.saturating_add(resp.series_count);
         for label in resp.labels {
@@ -108,6 +120,9 @@ impl FanoutClientCommand for LabelStatsFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        if let Err(err) = self.budget.check() {
+            return ctx.reply(Err(err));
+        }
         let state = std::mem::take(&mut self.state);
         let stats = merged_stats(state, self.options.label.as_deref(), self.options.limit);
         reply_with_postings_stats(ctx, &stats);
@@ -148,6 +163,7 @@ impl From<LabelCensus> for StatsResponse {
                         .collect(),
                 })
                 .collect(),
+            usage: None,
         }
     }
 }
@@ -190,6 +206,7 @@ mod tests {
                         .collect(),
                 })
                 .collect(),
+            usage: None,
         }
     }
 

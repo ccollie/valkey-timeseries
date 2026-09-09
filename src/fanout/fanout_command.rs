@@ -86,6 +86,9 @@ pub trait FanoutCommand: Default + Send + 'static {
     /// Generate the request to be sent to each target node.
     fn generate_request(&self) -> Self::Request;
 
+    /// How many nodes will be sent the request. Called once, before [`Self::generate_request`].
+    fn set_target_count(&mut self, _target_count: usize) {}
+
     /// Called once per response from a target node.
     ///
     /// Returning `Err(FanoutError)` will be treated as a
@@ -145,12 +148,13 @@ where
     );
     // First: a caller whose name cannot be carried to the shards fails before any work.
     let fanout_user = caller_user_name(ctx)?;
-    let op = command;
+    let mut op = command;
     let deadline = started + timeout;
     let (targets, cluster_fingerprint) = get_fanout_targets(ctx, targets);
     metrics::FANOUT_OPERATIONS.incr();
     metrics::FANOUT_TARGETS.incr_by(targets.len() as u64);
 
+    op.set_target_count(targets.len());
     let req = op.generate_request();
     let outstanding = targets.len();
     let db = get_current_db(ctx);
@@ -412,7 +416,8 @@ where
         // likewise leaves the result incomplete, and the client should see that it
         // can retry rather than a generic aggregate error. A shard that cannot
         // select the request's database never runs its share at all, so its error
-        // is the answer too.
+        // is the answer too. A shard that exceeded a query limit fails the query like one
+        // node exceeding it would, and its message names the limit to raise.
         if matches!(
             error.kind,
             ErrorKind::KeyPermissions
@@ -420,6 +425,7 @@ where
                 | ErrorKind::Busy
                 | ErrorKind::DatabaseSwapped
                 | ErrorKind::InvalidDb
+                | ErrorKind::QueryLimit
         ) {
             self.abort_error = Some(error);
             self.on_completion();

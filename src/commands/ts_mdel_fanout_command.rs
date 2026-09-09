@@ -1,4 +1,5 @@
 use crate::commands::fanout_codec::filters::{deserialize_matchers_list, serialize_matchers_list};
+use crate::commands::fanout_codec::query_budget::{FanoutBudget, budget_from_share, usage};
 use crate::commands::fanout_codec::{CountResponse, DateRange, MDelRequest};
 use crate::common::context::is_replica;
 use crate::common::replies::ReplyContext;
@@ -7,7 +8,6 @@ use crate::fanout::FanoutTarget;
 use crate::fanout::{FanoutClientCommand, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
 use crate::labels::filters::SeriesSelector;
-use crate::series::query_budget::QueryBudget;
 use crate::series::{TimestampRange, delete_series_by_selectors};
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult, ValkeyValue};
 
@@ -17,6 +17,7 @@ pub struct MDelFanoutCommand {
     date_range: Option<DateRange>,
     tags: Vec<String>,
     total_deleted: usize,
+    budget: FanoutBudget,
 }
 
 impl MDelFanoutCommand {
@@ -29,7 +30,9 @@ impl MDelFanoutCommand {
             let (start, end) = dr.get_timestamps(None);
             DateRange { start, end }
         });
+        let budget = FanoutBudget::for_filters(&selectors);
         MDelFanoutCommand {
+            budget,
             selectors,
             date_range,
             tags,
@@ -68,6 +71,7 @@ impl FanoutClientCommand for MDelFanoutCommand {
     }
 
     fn get_local_response(ctx: &FanoutContext, req: Self::Request) -> ValkeyResult<Self::Response> {
+        let share = req.budget;
         let filters = deserialize_matchers_list(Some(req.filters))
             .map_err(|_e| ValkeyError::Str(error_consts::COMMAND_DESERIALIZATION_ERROR))?;
 
@@ -92,10 +96,11 @@ impl FanoutClientCommand for MDelFanoutCommand {
         // node's replicas. The command itself cannot be propagated from here: this runs in a
         // fanout RPC handler whose context has no client argv for `ReplicateVerbatim` to copy,
         // and a replica replaying `TS.MDEL` would fan the command out a second time.
-        let budget = QueryBudget::from_config();
+        let budget = budget_from_share(share, &filters);
         let deleted_count = delete_series_by_selectors(&ctx, &filters, range, &budget)?;
         Ok(CountResponse {
             count: deleted_count as u64,
+            usage: Some(usage(&budget)),
         })
     }
 
@@ -106,7 +111,12 @@ impl FanoutClientCommand for MDelFanoutCommand {
         MDelRequest {
             range: self.date_range,
             filters,
+            budget: self.budget.share(),
         }
+    }
+
+    fn set_target_count(&mut self, target_count: usize) {
+        self.budget.set_target_count(target_count);
     }
 
     fn on_response(&mut self, resp: Self::Response, _target: &NodeInfo) -> FanoutCommandResult {
@@ -115,6 +125,9 @@ impl FanoutClientCommand for MDelFanoutCommand {
     }
 
     fn reply(&mut self, ctx: &ReplyContext) -> Status {
+        // Unlike the read commands, no check of the summed usage: every shard has already deleted
+        // by now, so an error would report that nothing happened to a caller whose keys are gone.
+        // The limit on a clustered delete is each shard's share, checked before it opens a key.
         ctx.reply(Ok(ValkeyValue::Integer(self.total_deleted as i64)))
     }
 }
