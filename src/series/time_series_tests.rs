@@ -1048,6 +1048,32 @@ mod tests {
     }
 
     #[test]
+    fn test_trim_clears_stale_empty_series_metadata() {
+        let mut series = TimeSeries::new();
+        series.retention = Duration::from_millis(1_000);
+
+        let mut stale_chunk = create_chunk(None);
+        stale_chunk
+            .add_sample(&Sample {
+                timestamp: 10_000,
+                value: 42.0,
+            })
+            .unwrap();
+        series.chunks.push(stale_chunk);
+        series.first_timestamp = 10_000;
+        series.total_samples = 0;
+        series.last_sample = Some(Sample::new(10_000, 42.0));
+
+        let result = series.trim().unwrap();
+
+        assert_eq!(result, 0);
+        assert_eq!(series.total_samples, 0);
+        assert!(series.chunks.is_empty());
+        assert_eq!(series.first_timestamp, 0);
+        assert_eq!(series.last_sample, None);
+    }
+
+    #[test]
     fn test_trim_all_chunks_before_min_timestamp() {
         let mut time_series = TimeSeries::new();
         let mut chunk1 = create_chunk(None);
@@ -2488,5 +2514,28 @@ mod tests {
         let picked: Vec<Sample> = all.iter().copied().step_by(3).collect();
         let timestamps: Vec<Timestamp> = picked.iter().map(|s| s.timestamp).collect();
         assert_eq!(series.samples_by_timestamps(&timestamps).unwrap(), picked);
+    }
+
+    /// `optimize` drops expired chunks, so the count and bounds it reports must follow them.
+    #[test]
+    fn test_optimize_accounts_for_expired_chunks() {
+        let mut series = TimeSeries::new();
+        series.retention = Duration::from_millis(1_000);
+        for timestamps in [[100, 200], [10_000, 10_500]] {
+            let mut chunk = create_chunk(None);
+            for timestamp in timestamps {
+                chunk.add_sample(&Sample::new(timestamp, 1.0)).unwrap();
+            }
+            series.chunks.push(chunk);
+        }
+        series.update_state_from_chunks();
+        assert_eq!(series.total_samples, 4);
+
+        series.optimize();
+
+        assert_eq!(series.chunks.len(), 1);
+        assert_eq!(series.total_samples, 2);
+        assert_eq!(series.first_timestamp, 10_000);
+        assert_eq!(series.last_sample, Some(Sample::new(10_500, 1.0)));
     }
 }

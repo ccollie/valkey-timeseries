@@ -1058,7 +1058,24 @@ impl TimeSeries {
     /// whole chunk. The write path uses [`Self::trim_lazily`]; this is for the places that
     /// need the prefix gone — defrag, the trim cron, and deletes (see [`Self::remove_range`]).
     pub(super) fn trim(&mut self) -> TsdbResult<usize> {
+        if self.reset_if_empty() {
+            return Ok(0);
+        }
         self.trim_expired(true)
+    }
+
+    /// Normalizes a series that counts no samples, and says whether it did. Its cached bounds
+    /// can drift during failed or partially-applied deletes, so maintenance resets them rather
+    /// than comparing stale ones against the retention floor.
+    fn reset_if_empty(&mut self) -> bool {
+        if !self.chunks.is_empty() && self.total_samples != 0 {
+            return false;
+        }
+        self.chunks.clear();
+        self.total_samples = 0;
+        self.first_timestamp = 0;
+        self.last_sample = None;
+        true
     }
 
     /// Whether a stored sample is older than the retention floor: what [`Self::trim`] would drop.
@@ -1417,12 +1434,14 @@ impl TimeSeries {
     }
 
     pub fn optimize(&mut self) {
-        if self.is_empty() {
+        if self.reset_if_empty() {
             return;
         }
 
-        let min_timestamp = self.get_min_timestamp();
-        self.remove_expired_chunks(min_timestamp);
+        // Drop expired chunks rather than seal them. Not `remove_expired_chunks`, which leaves
+        // the sample count and first timestamp to its caller. A failed boundary trim keeps the
+        // chunk as it was, and the trim cron reaches it later.
+        let _ = self.trim_lazily();
 
         // todo: merge chunks if possible
         let threads =
