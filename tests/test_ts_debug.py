@@ -271,6 +271,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-query-scan-budget',
             'ts-query-timeout-ms',
             'ts-slow-filter-log-ms',
+            'ts-query-yield-interval-ms',
             'ts-max-filters-per-command',
             'ts-max-regex-length',
             'ts-query-limit-mode',

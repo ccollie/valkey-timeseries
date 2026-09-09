@@ -1,5 +1,8 @@
-use std::ffi::CString;
+use crate::common::threads::{ThreadRole, YieldMode, current_role, yield_gil};
+use std::cell::Cell;
+use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
+use std::time::{Duration, Instant};
 use valkey_module::{
     Context, ContextFlags, RedisModule_GetSelectedDb, RedisModule_SelectDb, Status, ValkeyError,
     ValkeyModule_GetServerInfo, ValkeyModule_ServerInfoGetFieldSigned, ValkeyModuleCtx,
@@ -165,5 +168,74 @@ pub fn get_available_memory(ctx: &Context) -> Option<i64> {
         Some(if diff > 0 { diff } else { 0 })
     } else {
         None
+    }
+}
+
+/// Sent to clients whose commands are not `allow-busy` while a query holds the main thread.
+const BUSY_REPLY: &CStr = c"TSDB: a time series query is in progress";
+
+/// A main-thread hook invoked between batches of parallel work.
+///
+/// Exists so the loops that batch their work depend on *this*, not on [`ClientYielder`]: the
+/// batching is ordinary logic worth testing, while the yield behind it is an FFI call into the
+/// server's event loop that a unit test cannot make.
+pub trait BatchBoundary {
+    fn reached(&self);
+}
+
+impl BatchBoundary for ClientYielder<'_> {
+    fn reached(&self) {
+        self.maybe_yield();
+    }
+}
+
+/// Offers the main thread back to the server during a long command ([`yield_gil`]), so that a
+/// long filtered query is slow for one client instead of a stall for every client.
+///
+/// **Why this is safe despite open `SeriesGuard`s.** A [`crate::series::SeriesGuard`] is a raw
+/// pointer into the keyspace, and the materialization loop holds one per matched series across
+/// the yield, so anything that freed a `TimeSeries` during it would leave those dangling. On
+/// the main thread nothing can. Only `allow-busy` commands may run (verified with
+/// `COMMAND INFO` on Valkey 9.0): none of them deletes or writes a key, and no `TS.*` command
+/// is among them, so none re-enters the postings lock either. The module's own trim and sweep
+/// passes are time events, which a yield does not process. Measured on 9.0.4: a `DEL` sent
+/// during a yielding `TS.MRANGE` comes back `-BUSY` with [`BUSY_REPLY`].
+///
+/// **Main thread only.** Elsewhere a yield may release the GIL, and a guard held across that can
+/// dangle, so [`Self::from_config`] gives none to a fan-out share.
+///
+/// The argument rests on the server's `allow-busy` set, which this module cannot enforce, so
+/// `ts-query-yield-interval-ms` ships at `0` (never yield), and raising it is an operator's
+/// decision. The server yields only once `busy-reply-threshold` (default 5 s) has passed.
+pub struct ClientYielder<'a> {
+    ctx: &'a Context,
+    interval: Duration,
+    last: Cell<Instant>,
+}
+
+impl<'a> ClientYielder<'a> {
+    /// A yielder for this command, or `None` when `ts-query-yield-interval-ms` is `0` or the
+    /// caller is not on the main thread. With `None` the caller makes no yield checks at all.
+    pub fn from_config(ctx: &'a Context) -> Option<Self> {
+        if current_role() != ThreadRole::Main {
+            return None;
+        }
+        crate::config::query_yield_interval().map(|interval| Self {
+            ctx,
+            interval,
+            last: Cell::new(Instant::now()),
+        })
+    }
+
+    /// Yield if at least `interval` has passed since the last yield, else do nothing.
+    ///
+    /// Cheap enough to call between batches: one `Instant::now()` and a comparison.
+    pub fn maybe_yield(&self) {
+        let now = Instant::now();
+        if now.duration_since(self.last.get()) < self.interval {
+            return;
+        }
+        self.last.set(now);
+        yield_gil(self.ctx, YieldMode::Clients, Some(BUSY_REPLY));
     }
 }

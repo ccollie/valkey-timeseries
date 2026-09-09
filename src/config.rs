@@ -120,6 +120,16 @@ pub const SLOW_FILTER_LOG_MIN_MS: i64 = 0;
 pub const SLOW_FILTER_LOG_MAX_MS: i64 = 600_000;
 pub const SLOW_FILTER_LOG_DEFAULT_MS: u64 = 0;
 
+/// `ts-query-yield-interval-ms`: how much elapsed time a filtered query may spend on the main
+/// thread before offering it back to other clients via `RM_Yield`. `0` disables yielding.
+///
+/// Defaults to `0`. See `ClientYielder` for the safety argument that governs when
+/// this may be raised — the module holds raw pointers into the keyspace across the loop that
+/// yields, so what the server permits during a yield is load-bearing, not incidental.
+pub const QUERY_YIELD_INTERVAL_MIN_MS: i64 = 0;
+pub const QUERY_YIELD_INTERVAL_MAX_MS: i64 = 60_000;
+pub const QUERY_YIELD_INTERVAL_DEFAULT_MS: u64 = 0;
+
 /// `ts-max-filters-per-command`: matchers summed across every selector in one command.
 /// Bounds the multiplier on every per-matcher cost.
 pub const MAX_FILTERS_PER_COMMAND_MIN: i64 = 1;
@@ -503,6 +513,9 @@ static QUERY_TIMEOUT_MS: AtomicU64 = AtomicU64::new(QUERY_TIMEOUT_DEFAULT_MS);
 /// `ts-slow-filter-log-ms`. `0` disables slow-filter notices.
 static SLOW_FILTER_LOG_MS: AtomicU64 = AtomicU64::new(SLOW_FILTER_LOG_DEFAULT_MS);
 
+/// `ts-query-yield-interval-ms`. `0` disables cooperative yielding.
+static QUERY_YIELD_INTERVAL_MS: AtomicU64 = AtomicU64::new(QUERY_YIELD_INTERVAL_DEFAULT_MS);
+
 /// `ts-max-filters-per-command`. Never zero: the registered minimum is 1.
 static MAX_FILTERS_PER_COMMAND: AtomicI64 = AtomicI64::new(MAX_FILTERS_PER_COMMAND_DEFAULT);
 
@@ -550,6 +563,15 @@ pub fn slow_filter_log_threshold() -> Option<Duration> {
     }
 }
 
+/// `ts-query-yield-interval-ms`. `None` when cooperative yielding is disabled.
+#[inline]
+pub fn query_yield_interval() -> Option<Duration> {
+    match QUERY_YIELD_INTERVAL_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
+}
+
 /// `ts-max-filters-per-command`, as a count. Always at least 1.
 #[inline]
 pub fn max_filters_per_command() -> usize {
@@ -580,6 +602,8 @@ static QUERY_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-query-timeout-ms"));
 static SLOW_FILTER_LOG_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-slow-filter-log-ms"));
+static QUERY_YIELD_INTERVAL_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-query-yield-interval-ms"));
 static QUERY_LIMIT_MODE_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-query-limit-mode"));
 
@@ -826,6 +850,17 @@ fn update_slow_filter_log(val: &str) -> ValkeyResult<()> {
     Ok(())
 }
 
+fn update_query_yield_interval(val: &str) -> ValkeyResult<()> {
+    let duration = parse_duration_in_range(
+        "ts-query-yield-interval-ms",
+        val,
+        QUERY_YIELD_INTERVAL_MIN_MS,
+        QUERY_YIELD_INTERVAL_MAX_MS,
+    )?;
+    QUERY_YIELD_INTERVAL_MS.store(duration.max(0) as u64, Ordering::SeqCst);
+    Ok(())
+}
+
 fn update_query_limit_mode(val: &str) -> ValkeyResult<()> {
     let mode = QueryLimitMode::try_from(val)?;
     QUERY_LIMITS_ENFORCED.store(mode.is_enforcing(), Ordering::SeqCst);
@@ -1044,6 +1079,10 @@ fn read_query_timeout() -> ConfigValue {
 
 fn read_slow_filter_log() -> ConfigValue {
     ConfigValue::DurationMs(SLOW_FILTER_LOG_MS.load(Ordering::Relaxed) as i64)
+}
+
+fn read_query_yield_interval() -> ConfigValue {
+    ConfigValue::DurationMs(QUERY_YIELD_INTERVAL_MS.load(Ordering::Relaxed) as i64)
 }
 
 fn read_max_filters_per_command() -> ConfigValue {
@@ -1389,6 +1428,21 @@ pub static CONFIGS: &[ConfigDesc] = &[
         },
     },
     ConfigDesc {
+        name: "ts-query-yield-interval-ms",
+        read: read_query_yield_interval,
+        kind: ConfigType::Duration,
+        default: ConfigValue::DurationMs(QUERY_YIELD_INTERVAL_DEFAULT_MS as i64),
+        min: Some(ConfigValue::DurationMs(QUERY_YIELD_INTERVAL_MIN_MS)),
+        max: Some(ConfigValue::DurationMs(QUERY_YIELD_INTERVAL_MAX_MS)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Offer the main thread back to other clients once a filtered query has \
+                      run for this many milliseconds (0 = never yield)",
+        storage: ConfigStorage::Str {
+            cell: || &QUERY_YIELD_INTERVAL_STRING,
+            apply: update_query_yield_interval,
+        },
+    },
+    ConfigDesc {
         name: "ts-max-filters-per-command",
         read: read_max_filters_per_command,
         kind: ConfigType::Integer,
@@ -1665,6 +1719,7 @@ mod tests {
         ("ts-query-scan-budget", "5000000"),
         ("ts-query-timeout-ms", "0"),
         ("ts-slow-filter-log-ms", "0"),
+        ("ts-query-yield-interval-ms", "0"),
         ("ts-max-filters-per-command", "32"),
         ("ts-max-regex-length", "1024"),
         ("ts-query-limit-mode", "warn"),

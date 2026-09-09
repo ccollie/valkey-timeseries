@@ -740,3 +740,96 @@ class TestSlowFilterLog(ValkeyTimeSeriesTestCaseBase):
     def test_threshold_is_rejected_outside_its_bounds(self):
         with pytest.raises(ResponseError):
             self.set_config("ts-slow-filter-log-ms", 600001)
+
+
+class TestQueryYield(ValkeyTimeSeriesTestCaseBase):
+    """`ts-query-yield-interval-ms` — §2.8a of the remediation plan, audit finding F9.
+
+    Enabling the yield changes how `handle_non_grouped` schedules its work: one parallel region
+    becomes a batched loop with `RM_Yield` between batches. The behavioral contract is that this
+    is *only* a scheduling change, so these tests pin result equivalence rather than timing.
+
+    The concurrency property itself — that a `DEL` arriving mid-query is refused with `-BUSY`
+    rather than freeing a series the query still points at — is verified manually; see §2.8a of
+    docs/topics/filter-dos-remediation-plan.md for the measurement. It is not automated here
+    because the query would have to run for hundreds of milliseconds to make the race reliable,
+    which needs a dataset far too large to seed in this suite.
+    """
+
+    # Above YIELD_BATCH_SERIES (256) so the batched path runs more than one batch, which is the
+    # only configuration in which a yield can actually happen mid-query.
+    SERIES = 600
+    SAMPLES = 5
+
+    def set_config(self, name, value):
+        self.client.execute_command("CONFIG", "SET", f"ts.{name}", value)
+
+    def get_config(self, name):
+        return self.client.execute_command("CONFIG", "GET", f"ts.{name}")[1]
+
+    def seed(self):
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(self.SERIES):
+            pipe.execute_command("TS.CREATE", f"y{i}", "LABELS", "job", "api", "id", f"s{i}")
+            for t in range(self.SAMPLES):
+                pipe.execute_command("TS.ADD", f"y{i}", 1000 + t, float(i * 100 + t))
+        pipe.execute()
+
+    def test_default_is_off(self):
+        assert self.get_config("ts-query-yield-interval-ms") == b"0"
+
+    def test_interval_is_rejected_outside_its_bounds(self):
+        with pytest.raises(ResponseError):
+            self.set_config("ts-query-yield-interval-ms", 60001)
+
+    def test_enabling_the_yield_does_not_change_results(self):
+        """The batched path must return exactly what the single fan-out returns.
+
+        This is the regression that matters: batching splits the parallel region, and a bug in
+        the split would drop or duplicate whole batches of series — 600 series is more than two
+        batches, so a per-batch error could not hide.
+        """
+        self.seed()
+        query = ("TS.MRANGE", "-", "+", "FILTER", "job=api")
+        baseline = self.client.execute_command(*query)
+        try:
+            self.set_config("ts-query-yield-interval-ms", 1)
+            yielded = self.client.execute_command(*query)
+        finally:
+            self.set_config("ts-query-yield-interval-ms", 0)
+
+        assert len(yielded) == self.SERIES
+        assert yielded == baseline
+
+    def test_yield_is_stable_across_repeats_and_reverse(self):
+        # A yield re-enters the server's event loop mid-command, so running the query several
+        # times in a row is worth doing explicitly: a mistake in the batching state would show
+        # up as drift between runs rather than as a single wrong answer.
+        self.seed()
+        try:
+            self.set_config("ts-query-yield-interval-ms", 1)
+            first = self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+            for _ in range(3):
+                assert (
+                    self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+                    == first
+                )
+            rev = self.client.execute_command("TS.MREVRANGE", "-", "+", "FILTER", "job=api")
+            assert len(rev) == self.SERIES
+        finally:
+            self.set_config("ts-query-yield-interval-ms", 0)
+
+    def test_yield_composes_with_the_sample_budget(self):
+        # The batched loop breaks out on a breach instead of yielding again; the error must
+        # still be the budget's, not something the batching invented.
+        self.seed()
+        try:
+            self.set_config("ts-query-yield-interval-ms", 1)
+            self.set_config("ts-max-query-samples", 10)
+            self.set_config("ts-query-limit-mode", "enforce")
+            with pytest.raises(ResponseError, match="exceeded ts-max-query-samples"):
+                self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+        finally:
+            self.set_config("ts-query-limit-mode", "warn")
+            self.set_config("ts-max-query-samples", 0)
+            self.set_config("ts-query-yield-interval-ms", 0)

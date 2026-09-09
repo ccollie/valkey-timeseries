@@ -3,7 +3,7 @@ use crate::aggregators::{
     PartialSampleReducer, PartialState, bucket_start_for,
 };
 use crate::common::constants::{REDUCER_KEY, SOURCE_KEY};
-use crate::common::context::key_for_display;
+use crate::common::context::{BatchBoundary, ClientYielder, key_for_display};
 use crate::common::threads::{
     IntoParRayon, IterIntoParRayon, ParCollectionRayon, request_par_threads,
 };
@@ -152,6 +152,11 @@ pub(crate) enum SampleLimit {
     Head(usize),
     Tail(usize),
 }
+
+/// Series per parallel batch when cooperative yielding is enabled. Large enough that the
+/// per-batch synchronization is noise against decoding a series, small enough that the main
+/// thread comes back often relative to any sane `ts-query-yield-interval-ms`.
+const YIELD_BATCH_SERIES: usize = 256;
 
 /// Samples a [`BudgetedIter`] takes between charges. Parallel readers share the budget's
 /// counters, so charging each sample would bounce one cache line between them; a read can
@@ -478,7 +483,16 @@ pub(crate) fn process_mrange_query(
         })
         .collect();
 
-    process_mrange(series_metas, options, scope, limit, expired, budget)
+    let yielder = ClientYielder::from_config(ctx);
+    process_mrange(
+        series_metas,
+        options,
+        scope,
+        limit,
+        expired,
+        budget,
+        yielder.as_ref().map(|y| y as &dyn BatchBoundary),
+    )
 }
 
 fn process_mrange(
@@ -488,6 +502,7 @@ fn process_mrange(
     limit: Option<SampleLimit>,
     expired: &(dyn Fn() -> bool + Sync),
     budget: &QueryBudget,
+    yielder: Option<&dyn BatchBoundary>,
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     let is_clustered = scope.is_shard();
     let mut options = options;
@@ -523,7 +538,7 @@ fn process_mrange(
         // coordinator re-applies EXCLUDEEMPTY regardless, so a peer that ignores
         // the request flag still yields the same reply.
         let deadline = ReadDeadline::new(expired, budget);
-        let items = handle_non_grouped(metas, options, scope, limit, &deadline);
+        let items = handle_non_grouped(metas, options, scope, limit, &deadline, None);
         let mut items = deadline.finish(items)?;
         if exclude_empty {
             items.retain(|item| !item.data.is_empty());
@@ -535,7 +550,14 @@ fn process_mrange(
     let items = if is_grouped {
         handle_grouping(metas, options, &deadline)?
     } else {
-        handle_non_grouped(metas, options, MRangeScope::Client, None, &deadline)
+        handle_non_grouped(
+            metas,
+            options,
+            MRangeScope::Client,
+            None,
+            &deadline,
+            yielder,
+        )
     };
     let mut items = deadline.finish(items)?;
 
@@ -696,6 +718,7 @@ fn handle_non_grouped(
     scope: MRangeScope,
     limit: Option<SampleLimit>,
     deadline: &ReadDeadline<'_>,
+    yielder: Option<&dyn BatchBoundary>,
 ) -> Vec<MRangeSeriesResult> {
     let compress = scope.compress();
     let budget = deadline.budget;
@@ -786,14 +809,36 @@ fn handle_non_grouped(
             data,
         }
     };
-    if threads == 1 {
-        metas.into_iter().map(answer_one).collect()
-    } else {
-        metas
-            .into_par_rayon()
-            .num_threads(threads)
-            .map(answer_one)
-            .collect()
+    let answer = |metas: Vec<MRangeSeriesMeta<'_>>| -> Vec<MRangeSeriesResult> {
+        if threads == 1 {
+            metas.into_iter().map(answer_one).collect()
+        } else {
+            metas
+                .into_par_rayon()
+                .num_threads(threads)
+                .map(answer_one)
+                .collect()
+        }
+    };
+    let Some(yielder) = yielder else {
+        return answer(metas);
+    };
+    // The same work in batches, with the main thread offered back between them. Only the main
+    // thread may yield, so a batch boundary is the only place it can, and each batch costs one
+    // synchronization of the pool.
+    let mut items = Vec::with_capacity(metas.len());
+    let mut remaining = metas.into_iter();
+    loop {
+        let batch: Vec<_> = remaining.by_ref().take(YIELD_BATCH_SERIES).collect();
+        if batch.is_empty() {
+            return items;
+        }
+        items.extend(answer(batch));
+        // The caller's `finish` turns a breach into the command's error.
+        if budget.should_abort() {
+            return items;
+        }
+        yielder.reached();
     }
 }
 
@@ -1568,6 +1613,7 @@ pub(crate) fn local_mrange_query<R>(
                 latest: get_latest(&options.range, ctx, guard),
             })
             .collect();
+        let yielder = ClientYielder::from_config(ctx);
         return process_mrange(
             metas,
             options.clone(),
@@ -1575,6 +1621,7 @@ pub(crate) fn local_mrange_query<R>(
             None,
             &|| false,
             budget,
+            yielder.as_ref().map(|y| y as &dyn BatchBoundary),
         )
         .map(LocalMRange::Answered);
     };
@@ -2178,6 +2225,7 @@ mod tests {
             None,
             &|| true,
             unbudgeted(),
+            None,
         );
 
         match result {
@@ -2202,6 +2250,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
 
@@ -2248,6 +2297,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
         assert_eq!(keys_of(&results), vec!["n", "s", "u"]);
@@ -2260,6 +2310,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2276,6 +2327,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
         assert_eq!(keys_of(&results), vec!["n", "s"]);
@@ -2289,6 +2341,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2320,6 +2373,7 @@ mod tests {
                 None,
                 &|| false,
                 unbudgeted(),
+                None,
             )
             .unwrap();
             assert_eq!(keys_of(&results), vec!["s"], "reverse={is_reverse}");
@@ -2349,6 +2403,7 @@ mod tests {
             MRangeScope::Client,
             None,
             &ReadDeadline::new(&|| false, unbudgeted()),
+            None,
         );
         sort_mrange_results(&mut results, false);
 
@@ -2723,6 +2778,7 @@ mod tests {
                         MRangeScope::Client,
                         None,
                         &ReadDeadline::new(&|| false, unbudgeted()),
+                        None,
                     );
                     sort_mrange_results(&mut live, false);
 
@@ -2836,6 +2892,7 @@ mod tests {
                             MRangeScope::RemoteShard,
                             limit,
                             &ReadDeadline::new(&|| false, unbudgeted()),
+                            None,
                         );
                         if exclude_empty {
                             live.retain(|item| !item.data.is_empty());
@@ -2903,9 +2960,16 @@ mod tests {
         };
         let run = |scope| {
             let metas = vec![meta(&s1, "a", None), meta(&s2, "b", None)];
-            let mut results =
-                process_mrange(metas, options.clone(), scope, None, &|| false, unbudgeted())
-                    .unwrap();
+            let mut results = process_mrange(
+                metas,
+                options.clone(),
+                scope,
+                None,
+                &|| false,
+                unbudgeted(),
+                None,
+            )
+            .unwrap();
             sort_mrange_results(&mut results, false);
             results
         };
@@ -3421,6 +3485,7 @@ mod tests {
                                     MRangeScope::Client,
                                     Some(limit),
                                     &ReadDeadline::new(&|| false, unbudgeted()),
+                                    None,
                                 );
                                 sort_mrange_results(&mut shard, false);
                                 sort_mrange_results(&mut live, false);
@@ -3543,6 +3608,7 @@ mod tests {
                             None,
                             &|| false,
                             unbudgeted(),
+                            None,
                         )
                         .unwrap();
                         let case = format!(
@@ -3824,6 +3890,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
         assert_eq!(keys_of(&sent), vec!["a", "b"]);
@@ -3840,6 +3907,7 @@ mod tests {
             None,
             &|| false,
             unbudgeted(),
+            None,
         )
         .unwrap();
         assert_eq!(keys_of(&sent), vec!["a", "b", "c"]);
@@ -3869,6 +3937,7 @@ mod tests {
             None,
             &|| false,
             &budget,
+            None,
         ));
 
         // Group reduction charges the rows it reads, not the one it yields.
@@ -3930,5 +3999,76 @@ mod tests {
         let budget = sample_limit(0, true);
         assert_eq!(BudgetedIter::new(0..100, &budget).take(7).count(), 7);
         assert_eq!(budget.stats().samples, 7);
+    }
+
+    /// Counts batch boundaries in place of a real yield, which a unit test cannot make.
+    #[derive(Default)]
+    struct CountingBoundary(std::cell::Cell<usize>);
+
+    impl BatchBoundary for CountingBoundary {
+        fn reached(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    fn many_series(count: usize) -> Vec<TimeSeries> {
+        (0..count)
+            .map(|i| make_series(&[(0, i as f64), (10, (i * 2) as f64)]))
+            .collect()
+    }
+
+    /// `ts-query-yield-interval-ms` only changes how the work is scheduled: same series, same
+    /// samples, one boundary per batch.
+    #[test]
+    fn batched_yield_path_matches_the_unbatched_one() {
+        let series = many_series(YIELD_BATCH_SERIES + 5);
+        let keys: Vec<String> = (0..series.len()).map(|i| format!("k{i:04}")).collect();
+        let answer = |yielder: Option<&dyn BatchBoundary>| {
+            let metas = series.iter().zip(&keys).map(|(s, k)| meta(s, k, None));
+            process_mrange(
+                metas.collect(),
+                raw_options(),
+                MRangeScope::Client,
+                None,
+                &|| false,
+                unbudgeted(),
+                yielder,
+            )
+            .unwrap()
+        };
+        let samples_of = |result: &MRangeSeriesResult| match &result.data {
+            SeriesResultData::Chunk(chunk) => {
+                crate::series::chunks::ChunkOps::iter(chunk).collect::<Vec<Sample>>()
+            }
+            SeriesResultData::Rows(_) => panic!("expected samples, not multi-aggregation rows"),
+        };
+
+        let unbatched = answer(None);
+        let boundary = CountingBoundary::default();
+        let batched = answer(Some(&boundary));
+        assert_eq!(batched.len(), series.len());
+        assert_eq!(keys_of(&batched), keys_of(&unbatched));
+        for (b, u) in batched.iter().zip(&unbatched) {
+            assert_eq!(samples_of(b), samples_of(u), "series {:?}", b.key);
+        }
+        assert_eq!(boundary.0.get(), 2);
+    }
+
+    /// A breach in enforce mode stops the loop instead of yielding and resuming.
+    #[test]
+    fn batched_path_stops_at_a_breach_instead_of_yielding_again() {
+        let series = many_series(5);
+        let metas = series.iter().map(|s| meta(s, "k", None)).collect();
+        let boundary = CountingBoundary::default();
+        assert_sample_breach(process_mrange(
+            metas,
+            raw_options(),
+            MRangeScope::Client,
+            None,
+            &|| false,
+            &sample_limit(1, true),
+            Some(&boundary),
+        ));
+        assert_eq!(boundary.0.get(), 0, "a doomed query must not yield");
     }
 }
