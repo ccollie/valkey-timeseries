@@ -1,7 +1,7 @@
 # Filter DoS Remediation Plan
 
-**Status:** plan, not implemented
-**Date:** 2026-09-02
+**Status:** PRs 1–7 implemented (items 2.1–2.7); 2.8 and 2.9 outstanding
+**Date:** 2026-09-02 · **updated 2026-09-08**
 **Resolves:** the open findings in [`filter-dos-audit.md`](filter-dos-audit.md) (F2, F3, F5–F9) and the
 `proposal.md` row "No cap on matched series, materialized samples, query range, or matchers; `RM_Yield`
 is never called; no query timeout or cancellation."
@@ -270,12 +270,35 @@ it.
   when absent (a peer on an older version still works; it just enforces its local limit).
 - Coordinator: after merging, re-check the total matched and sample counts against the undivided
   limit. This catches skew where one shard used less than its share and another more.
+  **Read commands only — see the `TS.MDEL` carve-out below.**
 - Fanout timeout: on `FanoutError::timeout()`, the coordinator today only stops waiting. Shards
   carrying `deadline_remaining_ms` will now stop on their own at roughly the same instant, which is
   the cancellation the audit says is missing. No new RPC is needed.
 
-Tests: the `*_cme` pytest suites (see the cluster harness memory) gain cases where the coordinator
-limit is below `shards × per-shard matches`, asserting the error surfaces at the coordinator.
+Two things the plan did not anticipate, both found by the `*_cme` tests below and fixed:
+
+**A shard's breach message was being discarded.** A budget error reaching the coordinator as a
+per-shard failure was aggregated into `"Internal error in fanout operation 'mrange'"`, throwing away
+the limit name and both numbers — the entire content of the error, per §2.1. Budget errors now carry
+a dedicated `ErrorKind::QueryLimit` (classified by the shared `"TSDB: query exceeded ts-"` prefix,
+since the messages are dynamic) and surface verbatim via `abort_error`, exactly as key-permission
+denials already did. Waiting on the remaining shards is pointless once the limit is blown.
+
+**`TS.MDEL` gets no coordinator re-check.** By the time `reply()` runs, every shard has already
+executed its delete; failing there reported an error over a delete that had fully happened, so the
+caller believed nothing was removed while the keyspace said otherwise. That is worse than no check —
+it is the invisible data loss the audit's error-rather-than-truncate policy for `TS.MDEL` exists to
+prevent. The clustered delete is therefore bounded by the *per-shard share*, which each shard charges
+pre-flight in `postings_for_selectors`; the undivided global limit cannot be applied to a mutation
+after the fact without a two-phase count-then-delete protocol, which is out of scope. The read
+commands keep the re-check, where it is free of this hazard.
+
+Tests: `tests/test_ts_query_limits_cme.py` (new). The load-bearing case is
+`test_coordinator_catches_a_total_no_shard_exceeded`: 3 shards × 3 series with a limit of 8 gives
+each shard a share of `ceil(8/3) = 3`, so every shard matches exactly its share and none trips — the
+breach exists only in the sum, which is the skew case the re-check is for. Also covered: the
+`K × num_shards` amplification the audit names, all eight fanout commands as a matrix, the scan
+budget staying undivided, `TS.MDEL` deleting nothing when rejected, and warn/zero modes.
 
 ### 2.8 Yielding and off-thread execution (closes F9 incrementally)
 
@@ -321,21 +344,26 @@ This is a heuristic gate in front of 2.4's exact budget. Ship it last, `warn`-on
 
 ## 3. Sequencing and PR boundaries
 
-| PR | Contents | Depends on | Behavior change for valid queries |
-|---|---|---|---|
-| 1 | 2.1 config + `QueryBudget` + errors | — | none |
-| 2 | 2.2 stage-1 caps + planner guard | 1 | rejects >32 matchers or >1 KB regex |
-| 3 | 2.3 matched-series cap (warn-only default) | 1 | none in warn mode |
-| 4 | 2.4 scan budget + deadline in scan loop | 1, 3 (signature) | none in warn mode |
-| 5 | 2.5 sample budget in mrange | 1 | none in warn mode |
-| 6 | 2.6 observability | 3, 4, 5 | none |
-| 7 | 2.7 cluster propagation | 3, 4, 5 | none |
-| 8 | 2.8a yield | 5 | none (flag default off until verified safe) |
-| 9 | 2.8b blocking reads | 8 | latency profile only |
-| 10 | 2.9 cost pre-flight | 4, 6 | none in warn mode |
+| PR | Contents | Depends on | Behavior change for valid queries | Status |
+|---|---|---|---|---|
+| 1 | 2.1 config + `QueryBudget` + errors | — | none | **done** |
+| 2 | 2.2 stage-1 caps + planner guard | 1 | rejects >32 matchers or >1 KB regex | **done** |
+| 3 | 2.3 matched-series cap (warn-only default) | 1 | none in warn mode | **done** |
+| 4 | 2.4 scan budget + deadline in scan loop | 1, 3 (signature) | none in warn mode | **done** |
+| 5 | 2.5 sample budget in mrange | 1 | none in warn mode | **done** |
+| 6 | 2.6 observability | 3, 4, 5 | none | **done** |
+| 7 | 2.7 cluster propagation | 3, 4, 5 | none | **done** |
+| 8 | 2.8a yield | 5 | none (flag default off until verified safe) | outstanding |
+| 9 | 2.8b blocking reads | 8 | latency profile only | outstanding |
+| 10 | 2.9 cost pre-flight | 4, 6 | none in warn mode | outstanding |
 
 PRs 1–5 are the minimum to mark the `proposal.md` row closed for caps and timeout. PR 8 closes the
 `RM_Yield` clause.
+
+Still outstanding across the done rows, both flagged in place above: the §2.4 benchmark for the
+regex-no-prefix shape (the batching argument is reasoned, not measured), and the §5 benchmark and
+live-reproduction numbers that are meant to set the enforce-mode defaults. Every limit ships
+`warn`-only, so no default depends on those numbers yet — but step 4 of §4 does.
 
 ---
 
