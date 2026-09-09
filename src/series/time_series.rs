@@ -1417,6 +1417,13 @@ impl TimeSeries {
     }
 
     pub fn optimize(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+
+        let min_timestamp = self.get_min_timestamp();
+        self.remove_expired_chunks(min_timestamp);
+
         // todo: merge chunks if possible
         let threads =
             request_par_threads(self.chunks.len(), self.chunks.iter().map(|c| c.len()).sum());
