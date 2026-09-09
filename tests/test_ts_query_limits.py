@@ -52,6 +52,24 @@ class TestQueryLimits(ValkeyTimeSeriesTestCaseBase):
     def test_defaults_are_registered(self):
         assert self.get_config("ts-max-filters-per-command") == b"32"
         assert self.get_config("ts-max-regex-length") == b"1024"
+        assert self.get_config("ts-slow-filter-log-ms") == b"0"
+
+    def test_info_exposes_query_limit_counters(self):
+        before = self.client.execute_command("INFO", "ts_query_limits")
+        assert "ts_filters_per_command_rejections_total" in before
+        assert "ts_warn_only_breaches_total" in before
+
+        self.set_config("ts-max-filters-per-command", 1)
+        try:
+            with pytest.raises(ResponseError, match=TOO_MANY_FILTERS):
+                self.client.execute_command("TS.QUERYINDEX", "name=cpu", "node=node1")
+        finally:
+            self.set_config("ts-max-filters-per-command", 32)
+
+        after = self.client.execute_command("INFO", "ts_query_limits")
+        assert int(after["ts_filters_per_command_rejections_total"]) == (
+            int(before["ts_filters_per_command_rejections_total"]) + 1
+        )
 
     @pytest.mark.parametrize("command,prefix", FILTERED_COMMANDS)
     def test_filter_count_cap_applies_to_every_filtered_command(self, command, prefix):
@@ -516,3 +534,209 @@ class TestScanBudget(ValkeyTimeSeriesTestCaseBase):
             )
         finally:
             self.reset()
+
+
+class TestQuerySampleBudget(ValkeyTimeSeriesTestCaseBase):
+    """`ts-max-query-samples` — §2.5 of the remediation plan, audit finding F2.
+
+    The budget is a *total* across the whole query, charged inside the per-series iterators
+    as samples are materialized. That is the distinction the audit is about: `COUNT` is
+    per-series, so `COUNT 10000` over 100k series is 1e9 samples, not 10k. These tests pin
+    the total-ness, because a per-series reading of the limit would pass every one of them
+    except `test_count_alone_does_not_satisfy_the_budget`.
+    """
+
+    SERIES = 10
+    SAMPLES_PER_SERIES = 20
+    TOTAL = SERIES * SAMPLES_PER_SERIES
+    EXCEEDED = "exceeded ts-max-query-samples"
+
+    def set_config(self, name, value):
+        self.client.execute_command("CONFIG", "SET", f"ts.{name}", value)
+
+    def seed(self):
+        for i in range(self.SERIES):
+            key = f"s{i}"
+            self.client.execute_command("TS.CREATE", key, "LABELS", "job", "api")
+            for t in range(self.SAMPLES_PER_SERIES):
+                self.client.execute_command("TS.ADD", key, 1000 + t, float(t))
+
+    def enforce(self, limit):
+        self.set_config("ts-max-query-samples", limit)
+        self.set_config("ts-query-limit-mode", "enforce")
+
+    def reset(self):
+        self.set_config("ts-query-limit-mode", "warn")
+        self.set_config("ts-max-query-samples", 0)
+
+    def test_default_is_off(self):
+        assert (
+            self.client.execute_command("CONFIG", "GET", "ts.ts-max-query-samples")[1]
+            == b"0"
+        )
+
+    def test_budget_is_a_total_across_series(self):
+        self.seed()
+        try:
+            # Below the total but far above any single series' 20 samples: a per-series
+            # limit would let this through.
+            self.enforce(self.TOTAL // 2)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+
+            self.enforce(self.TOTAL)
+            result = self.client.execute_command(
+                "TS.MRANGE", "-", "+", "FILTER", "job=api"
+            )
+            assert len(result) == self.SERIES
+        finally:
+            self.reset()
+
+    def test_count_alone_does_not_satisfy_the_budget(self):
+        # The audit's central F2 case: an operator reads `COUNT 20` as "this query returns at
+        # most 20 samples". It does not — it is 20 *per series*, so the query materializes
+        # 200. With the budget at 100 the command must fail rather than quietly allocate.
+        self.seed()
+        try:
+            self.enforce(self.TOTAL // 2)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command(
+                    "TS.MRANGE",
+                    "-",
+                    "+",
+                    "COUNT",
+                    self.SAMPLES_PER_SERIES,
+                    "FILTER",
+                    "job=api",
+                )
+        finally:
+            self.reset()
+
+    def test_grouping_charges_pre_reduction_samples(self):
+        # GROUPBY clears the per-series COUNT so it can apply it to the reduced stream, which
+        # is what makes the pre-reduction read unbounded in the audit. The budget has to be
+        # charged inside the per-series iterators, before the reducer sees them, or a grouped
+        # query would be exempt from the very limit it most needs.
+        self.seed()
+        try:
+            self.enforce(self.TOTAL // 2)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command(
+                    "TS.MRANGE",
+                    "-",
+                    "+",
+                    "FILTER",
+                    "job=api",
+                    "GROUPBY",
+                    "job",
+                    "REDUCE",
+                    "sum",
+                )
+        finally:
+            self.reset()
+
+    def test_mrevrange_is_charged_too(self):
+        self.seed()
+        try:
+            self.enforce(self.TOTAL // 2)
+            with pytest.raises(ResponseError, match=self.EXCEEDED):
+                self.client.execute_command(
+                    "TS.MREVRANGE", "-", "+", "FILTER", "job=api"
+                )
+        finally:
+            self.reset()
+
+    def test_warn_mode_completes_the_query(self):
+        self.seed()
+        try:
+            self.set_config("ts-max-query-samples", 1)
+            self.set_config("ts-query-limit-mode", "warn")
+            # Warn mode records the breach but must not change the reply: every series is
+            # still returned with all its samples.
+            result = self.client.execute_command(
+                "TS.MRANGE", "-", "+", "FILTER", "job=api"
+            )
+            assert len(result) == self.SERIES
+        finally:
+            self.reset()
+
+    def test_zero_disables_the_budget(self):
+        self.seed()
+        try:
+            self.set_config("ts-query-limit-mode", "enforce")
+            self.set_config("ts-max-query-samples", 0)
+            result = self.client.execute_command(
+                "TS.MRANGE", "-", "+", "FILTER", "job=api"
+            )
+            assert len(result) == self.SERIES
+        finally:
+            self.reset()
+
+    def test_error_reports_both_numbers(self):
+        self.seed()
+        try:
+            self.enforce(5)
+            with pytest.raises(ResponseError) as excinfo:
+                self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+            msg = str(excinfo.value)
+            assert "limit 5" in msg, msg
+            assert "materialized" in msg, msg
+        finally:
+            self.reset()
+
+
+class TestSlowFilterLog(ValkeyTimeSeriesTestCaseBase):
+    """`ts-slow-filter-log-ms` — §2.6 of the remediation plan.
+
+    The audit's §5.9 point: a limit shipped without a way to see how close real traffic runs
+    to it will be set wrong, and the first thing an operator does when a limit fires is
+    disable it. This log is the data source for choosing the enforce-mode defaults, so it
+    has to actually emit — with the numbers, not just a "slow query" marker.
+    """
+
+    def set_config(self, name, value):
+        self.client.execute_command("CONFIG", "SET", f"ts.{name}", value)
+
+    # Enough work that the query cannot finish inside the 1 ms threshold: the smallest
+    # non-disabled threshold is 1 ms, so the dataset — not the threshold — is what has to
+    # make this deterministic. 400 series x 50 samples is 20k samples materialized, three
+    # orders of magnitude past the boundary on any machine that can run the suite.
+    SERIES = 400
+    SAMPLES = 50
+
+    def seed(self):
+        pipe = self.client.pipeline(transaction=False)
+        for i in range(self.SERIES):
+            pipe.execute_command(
+                "TS.CREATE", f"slow{i}", "LABELS", "job", "api", "id", f"s{i}"
+            )
+            for t in range(self.SAMPLES):
+                pipe.execute_command("TS.ADD", f"slow{i}", 1000 + t, float(t))
+        pipe.execute()
+
+    def test_slow_query_is_logged_with_its_counters(self):
+        self.seed()
+        try:
+            self.set_config("ts-slow-filter-log-ms", 1)
+            self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+
+            assert self.server.verify_string_in_logfile("slow filtered query")
+            # The counters are the reason the line exists; a bare marker would not let an
+            # operator size ts-max-matched-series from it.
+            assert self.server.verify_string_in_logfile("matched=")
+            assert self.server.verify_string_in_logfile("scanned=")
+            assert self.server.verify_string_in_logfile("materialized=")
+            assert self.server.verify_string_in_logfile("elapsed_ms=")
+        finally:
+            self.set_config("ts-slow-filter-log-ms", 0)
+
+    def test_zero_disables_the_log(self):
+        # The same query that trips the log above, with the threshold at its default of 0.
+        # Each test gets a fresh server, so nothing else can have written the line.
+        self.seed()
+        self.client.execute_command("TS.MRANGE", "-", "+", "FILTER", "job=api")
+        assert not self.server.verify_string_in_logfile("slow filtered query")
+
+    def test_threshold_is_rejected_outside_its_bounds(self):
+        with pytest.raises(ResponseError):
+            self.set_config("ts-slow-filter-log-ms", 600001)
