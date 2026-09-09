@@ -7,6 +7,7 @@ use crate::common::replies::ReplyContext;
 use crate::error_consts;
 use crate::fanout::{FanoutClientCommand, FanoutTarget, NodeInfo};
 use crate::fanout::{FanoutCommandResult, FanoutContext};
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::MGetRequest;
 use valkey_module::{Context, Status, ValkeyError, ValkeyResult};
 
@@ -55,8 +56,9 @@ impl FanoutClientCommand for MGetFanoutCommand {
             local: false,
         };
 
+        let budget = QueryBudget::from_config_for_filters(&mreq.filters);
         Ok(MultiGetResponse {
-            values: read_mget_values(ctx, mreq)?,
+            values: read_mget_values(ctx, mreq, &budget)?,
         })
     }
 

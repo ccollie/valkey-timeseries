@@ -10,6 +10,7 @@ use crate::series::mrange::{
     LocalMRange, MRangeScope, decode_snapshot_series, is_snapshot_answerable, local_mrange_query,
     process_mrange_query,
 };
+use crate::series::query_budget::QueryBudget;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -120,7 +121,9 @@ fn mrange_internal(ctx: &Context, args: Vec<ValkeyString>, reverse: bool) -> Val
     }
 
     let shape = MRangeReplyShape::from_options(&options);
-    let result_rows = process_mrange_query(ctx, options, MRangeScope::Client, None, &|| false)?;
+    let budget = QueryBudget::from_config_for_filters(&options.filters);
+    let result_rows =
+        process_mrange_query(ctx, options, MRangeScope::Client, None, &|| false, &budget)?;
     reply_with_mrange_series_results(&ReplyContext::new(ctx.ctx), &result_rows, &shape)
 }
 
@@ -144,7 +147,9 @@ fn mrange_deferred(
 ) -> ValkeyResult {
     let shape = MRangeReplyShape::from_options(&options);
     let contended = mrange_contended(ctx);
-    let (slot, series) = match local_mrange_query(ctx, &options, contended, || {
+    // One budget for the whole command: it follows a deferred read onto the lane.
+    let budget = QueryBudget::from_config_for_filters(&options.filters);
+    let (slot, series) = match local_mrange_query(ctx, &options, contended, &budget, || {
         MRANGE_EXECUTOR.try_reserve().ok()
     })? {
         LocalMRange::Answered(rows) => {
@@ -155,7 +160,7 @@ fn mrange_deferred(
     let Some(blocked_client) = block_client(ctx) else {
         // The server would not block this client: answer it here, from the snapshot.
         drop(slot);
-        let rows = decode_snapshot_series(series, &options, &|| false)?;
+        let rows = decode_snapshot_series(series, &options, &|| false, &budget)?;
         return reply_with_mrange_series_results(&ReplyContext::new(ctx.ctx), &rows, &shape);
     };
     // A job the lane refuses is dropped unrun, and its blocked client answers with an error as
@@ -164,8 +169,8 @@ fn mrange_deferred(
         let thread_ctx = ThreadSafeReplyContext::with_blocked_client(blocked_client);
         // A client that disconnects stops the decode: nobody would read the reply.
         let gone = thread_ctx.disconnected();
-        let rows = match decode_snapshot_series(series, &options, &|| gone.load(Ordering::Relaxed))
-        {
+        let expired = || gone.load(Ordering::Relaxed);
+        let rows = match decode_snapshot_series(series, &options, &expired, &budget) {
             Ok(rows) => rows,
             Err(err) => {
                 let _ = thread_ctx.reply(Err(err));

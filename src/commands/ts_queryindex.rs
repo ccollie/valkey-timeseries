@@ -51,7 +51,7 @@ pub fn ts_queryindex_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
     // that is done in batches; building the reply and freeing the keys then leave the main
     // thread entirely. Keys are replied in index order: the contract leaves order undefined,
     // and sorting cost a large read about 40%.
-    let budget = QueryBudget::from_config();
+    let budget = QueryBudget::from_config_for_filters(&options.matchers);
     let selection = SeriesSelection::Matching(&options.matchers);
     match schedule_series_read(ctx, selection, options.date_range, &budget)? {
         SeriesReadPlacement::Background(plan) => run_read_on_analysis_lane(

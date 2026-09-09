@@ -53,7 +53,7 @@ pub fn ts_labelstats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult
         return LabelTotalsFanoutCommand::new(options, series_only).exec(ctx);
     }
 
-    let budget = QueryBudget::from_config();
+    let budget = QueryBudget::from_config_for_filters(&options.filters);
 
     if options.totals {
         let index = read_timeseries_index(ctx);

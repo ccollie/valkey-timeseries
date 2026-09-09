@@ -340,6 +340,11 @@ impl QueryBudget {
         self.check_count(LimitKind::QuerySamples, self.limits.max_samples, observed)
     }
 
+    /// Take back `n` samples charged for work that is about to be done, and charged, again.
+    pub fn refund_samples(&self, n: u64) {
+        self.samples.fetch_sub(n, Ordering::Relaxed);
+    }
+
     /// Record how many series the selectors matched and check it against
     /// `ts-max-matched-series`.
     ///

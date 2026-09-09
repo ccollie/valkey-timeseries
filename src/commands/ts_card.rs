@@ -53,7 +53,7 @@ pub fn ts_card_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return operation.exec(ctx);
     }
 
-    let budget = QueryBudget::from_config();
+    let budget = QueryBudget::from_config_for_filters(&options.matchers);
 
     // Index-only counts do not open series, so they stay inline, as does an invalid
     // range-only request so it keeps its ordinary error.

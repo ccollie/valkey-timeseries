@@ -160,7 +160,7 @@ pub fn process_mget_request(
     let opts: MatchFilterOptions = options.filters.into();
     let selected_labels = &options.selected_labels;
 
-    let budget = QueryBudget::from_config();
+    let budget = QueryBudget::from_config_for_filters(&opts.matchers);
     with_matched_series(
         ctx,
         &mut series,
@@ -191,16 +191,16 @@ pub fn process_mget_request(
 pub fn read_mget_values<S: GilSource + ?Sized>(
     src: &S,
     options: MGetRequest,
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<MGetValue>> {
     let opts: MatchFilterOptions = options.filters.into();
     let selected_labels = &options.selected_labels;
-    let budget = QueryBudget::from_config();
     let replan = || {
         SeriesCursor::plan(
             src.db(),
             SeriesSelection::Matching(&opts.matchers),
             opts.date_range,
-            &budget,
+            budget,
         )
     };
 

@@ -153,6 +153,67 @@ pub(crate) enum SampleLimit {
     Tail(usize),
 }
 
+/// Samples a [`BudgetedIter`] takes between charges. Parallel readers share the budget's
+/// counters, so charging each sample would bounce one cache line between them; a read can
+/// overrun `ts-max-query-samples` by at most this much per reader.
+const SAMPLE_CHARGE_BATCH: u64 = 1024;
+
+/// Charges the samples or rows taken from `inner` to the query's budget, ending the stream once
+/// an enforced limit is exceeded. Readers cannot return an error through the parallel
+/// combinators, so [`ReadDeadline::finish`] reports the breach.
+struct BudgetedIter<'b, I> {
+    inner: I,
+    budget: &'b QueryBudget,
+    /// Taken from `inner` and not charged yet.
+    uncharged: u64,
+}
+
+impl<'b, I> BudgetedIter<'b, I> {
+    fn new(inner: I, budget: &'b QueryBudget) -> Self {
+        Self {
+            inner,
+            budget,
+            uncharged: 0,
+        }
+    }
+
+    /// Charges what was taken since the last charge. `false` once the query must stop.
+    #[cold]
+    fn charge(&mut self) -> bool {
+        let taken = std::mem::take(&mut self.uncharged);
+        let charged = self.budget.charge_samples(taken);
+        charged.is_ok() && self.budget.check_deadline().is_ok() && !self.budget.should_abort()
+    }
+}
+
+impl<I: Iterator> Iterator for BudgetedIter<'_, I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.uncharged == SAMPLE_CHARGE_BATCH && !self.charge() {
+            return None;
+        }
+        let item = self.inner.next()?;
+        self.uncharged += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        // An enforced limit can end the stream at the first charge.
+        let (lower, upper) = self.inner.size_hint();
+        (lower.min(SAMPLE_CHARGE_BATCH as usize), upper)
+    }
+}
+
+impl<I> Drop for BudgetedIter<'_, I> {
+    /// The last, partial batch, also when the consumer stopped early. A breach is recorded in
+    /// the budget.
+    fn drop(&mut self) {
+        let _ = self.budget.charge_samples(self.uncharged);
+    }
+}
+
 impl SampleLimit {
     pub(crate) fn apply<'a, I>(self, iter: I) -> Box<dyn Iterator<Item = I::Item> + 'a>
     where
@@ -208,6 +269,7 @@ pub(crate) fn process_mrange_group_partials(
     options: MRangeOptions,
     limit: Option<SampleLimit>,
     expired: &(dyn Fn() -> bool + Sync),
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<GroupPartialsResult>> {
     // ACL is enforced per matched key in `series_by_selectors` below, as on every other
     // TS.MRANGE path: requiring read access to *all* keys here refused a GROUPBY over keys the
@@ -218,8 +280,7 @@ pub(crate) fn process_mrange_group_partials(
 
     let (grouping, reducer) = group_partial_reducer(&options)?;
 
-    let budget = QueryBudget::from_config();
-    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
+    let series_guards = series_by_selectors(ctx, &options.filters, None, budget)?;
 
     let mut series_metas: Vec<MRangeSeriesMeta> = series_guards
         .iter()
@@ -244,7 +305,7 @@ pub(crate) fn process_mrange_group_partials(
         .filter(|a| a.is_multi())
         .map(|a| a.aggregations.len());
 
-    let deadline = ReadDeadline::new(expired);
+    let deadline = ReadDeadline::new(expired, budget);
     let threads = request_par_threads(
         grouped.len(),
         grouped
@@ -277,7 +338,10 @@ pub(crate) fn process_mrange_group_partials(
                     .series
                     .iter()
                     .map(|meta| {
-                        create_row_iterator(meta.series, &options.range, meta.latest, false)
+                        BudgetedIter::new(
+                            create_row_iterator(meta.series, &options.range, meta.latest, false),
+                            budget,
+                        )
                     })
                     .collect();
                 let (timestamps, states) = reduce_group_rows(iterators, &reducer, columns, limit);
@@ -287,7 +351,10 @@ pub(crate) fn process_mrange_group_partials(
                     .series
                     .iter()
                     .map(|meta| {
-                        create_range_iterator(meta.series, &options.range, meta.latest, false)
+                        BudgetedIter::new(
+                            create_range_iterator(meta.series, &options.range, meta.latest, false),
+                            budget,
+                        )
                     })
                     .collect();
                 let (timestamps, states) = reduce_group_samples(iterators, &reducer, limit);
@@ -384,6 +451,7 @@ pub(crate) fn process_mrange_query(
     scope: MRangeScope,
     limit: Option<SampleLimit>,
     expired: &(dyn Fn() -> bool + Sync),
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     if options.filters.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
@@ -393,8 +461,7 @@ pub(crate) fn process_mrange_query(
     // fails closed if the filter matches any series the caller cannot read.
     // (An all-keys gate here would wrongly reject users who only have access to
     // the keys they actually match, and is inconsistent with TS.MGET.)
-    let budget = QueryBudget::from_config();
-    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
+    let series_guards = series_by_selectors(ctx, &options.filters, None, budget)?;
 
     let series_metas: Vec<MRangeSeriesMeta> = series_guards
         .iter()
@@ -411,7 +478,7 @@ pub(crate) fn process_mrange_query(
         })
         .collect();
 
-    process_mrange(series_metas, options, scope, limit, expired)
+    process_mrange(series_metas, options, scope, limit, expired, budget)
 }
 
 fn process_mrange(
@@ -420,6 +487,7 @@ fn process_mrange(
     scope: MRangeScope,
     limit: Option<SampleLimit>,
     expired: &(dyn Fn() -> bool + Sync),
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     let is_clustered = scope.is_shard();
     let mut options = options;
@@ -454,7 +522,7 @@ fn process_mrange(
         // already decided here and dropping it now only saves transfer. The
         // coordinator re-applies EXCLUDEEMPTY regardless, so a peer that ignores
         // the request flag still yields the same reply.
-        let deadline = ReadDeadline::new(expired);
+        let deadline = ReadDeadline::new(expired, budget);
         let items = handle_non_grouped(metas, options, scope, limit, &deadline);
         let mut items = deadline.finish(items)?;
         if exclude_empty {
@@ -463,17 +531,13 @@ fn process_mrange(
         return Ok(items);
     }
 
-    let mut items = if is_grouped {
-        handle_grouping(metas, options, &ReadDeadline::new(&|| false))?
+    let deadline = ReadDeadline::new(&|| false, budget);
+    let items = if is_grouped {
+        handle_grouping(metas, options, &deadline)?
     } else {
-        handle_non_grouped(
-            metas,
-            options,
-            MRangeScope::Client,
-            None,
-            &ReadDeadline::new(&|| false),
-        )
+        handle_non_grouped(metas, options, MRangeScope::Client, None, &deadline)
     };
+    let mut items = deadline.finish(items)?;
 
     // EXCLUDEEMPTY is rejected together with GROUPBY at parse time, so this only
     // ever trims per-series results.
@@ -526,25 +590,31 @@ fn create_iter<'a>(
     )
 }
 
-/// Stops a shard's decode once its requester has given up. Decoding runs on a pool, so each
+/// Stops a decode once its requester has given up or the query has exceeded an enforced limit of
+/// its budget. Decoding runs on a pool, so each
 /// series or group asks before starting, what it returns is discarded, and [`Self::finish`]
 /// turns the whole read into the error. A read that got to the end is answered however late:
 /// only a read with work left is abandoned.
 struct ReadDeadline<'a> {
     expired: &'a (dyn Fn() -> bool + Sync),
     abandoned: AtomicBool,
+    budget: &'a QueryBudget,
 }
 
 impl<'a> ReadDeadline<'a> {
-    fn new(expired: &'a (dyn Fn() -> bool + Sync)) -> Self {
+    fn new(expired: &'a (dyn Fn() -> bool + Sync), budget: &'a QueryBudget) -> Self {
         Self {
             expired,
             abandoned: AtomicBool::new(false),
+            budget,
         }
     }
 
     fn passed(&self) -> bool {
-        if self.abandoned.load(Ordering::Relaxed) {
+        if self.abandoned.load(Ordering::Relaxed)
+            || self.budget.should_abort()
+            || self.budget.check_deadline().is_err()
+        {
             return true;
         }
         let passed = (self.expired)();
@@ -558,6 +628,7 @@ impl<'a> ReadDeadline<'a> {
         if self.abandoned.load(Ordering::Relaxed) {
             return Err(ValkeyError::Str(error_consts::FANOUT_REQUESTER_GAVE_UP));
         }
+        self.budget.check_breach()?;
         Ok(results)
     }
 }
@@ -627,6 +698,7 @@ fn handle_non_grouped(
     deadline: &ReadDeadline<'_>,
 ) -> Vec<MRangeSeriesResult> {
     let compress = scope.compress();
+    let budget = deadline.budget;
     // A shard ships its series in time order; only a reverse `twa` read reaches it reversed.
     let descending = scope.is_shard() && options.is_reverse;
     let is_multi = options
@@ -671,7 +743,10 @@ fn handle_non_grouped(
                     }
                 }
             };
-            SeriesResultData::Rows(collect_ascending(iter, descending))
+            SeriesResultData::Rows(collect_ascending(
+                BudgetedIter::new(iter, budget),
+                descending,
+            ))
         } else {
             let iter = match limit {
                 Some(SampleLimit::Tail(count)) => create_range_tail_iterator(
@@ -689,7 +764,7 @@ fn handle_non_grouped(
                     }
                 }
             };
-            let samples = collect_ascending(iter, descending);
+            let samples = collect_ascending(BudgetedIter::new(iter, budget), descending);
             // Only a response that crosses the network is worth compressing —
             // and only once it holds enough samples to pay for the chunk
             // header (see `samples_to_chunk`).
@@ -746,6 +821,7 @@ fn handle_grouping<M: GroupMember>(
         return Err(ValkeyError::Str(error_consts::INTERNAL_ERROR));
     };
 
+    let budget = deadline.budget;
     let grouped_series_map = group_series_by_label(metas, grouping, options.with_labels);
 
     if grouped_series_map.is_empty() {
@@ -791,7 +867,7 @@ fn handle_grouping<M: GroupMember>(
             if deadline.passed() {
                 return Vec::new();
             }
-            series_bucket_rows(*meta, &options.range)
+            series_bucket_rows(*meta, &options.range, budget)
         };
         let mut rows: Vec<Vec<Sample>> = if series_threads == 1 {
             series_refs.iter().map(bucket_rows).collect()
@@ -811,7 +887,12 @@ fn handle_grouping<M: GroupMember>(
                     let samples = collect_samples(samples.into_iter(), options.is_reverse, count);
                     items.push(grouped_result(label_value, group_data, grouping, samples));
                 }
-                None => merged.push((label_value, group_data)),
+                None => {
+                    // The merge decodes the group again and charges it then.
+                    let staged: usize = group_rows.iter().map(Vec::len).sum();
+                    budget.refund_samples(staged as u64);
+                    merged.push((label_value, group_data));
+                }
             }
         }
     }
@@ -825,10 +906,11 @@ fn handle_grouping<M: GroupMember>(
             .as_ref()
             .expect("Grouping options should be present");
         let data = if is_multi {
-            let rows = get_grouped_rows(&group_data.series, &options, grouping, count);
+            let rows = get_grouped_rows(&group_data.series, &options, grouping, count, budget);
             SeriesResultData::Rows(rows)
         } else {
-            let samples = get_grouped_samples(&group_data.series, &options, grouping, count);
+            let samples =
+                get_grouped_samples(&group_data.series, &options, grouping, count, budget);
             // Grouping only runs on the node answering the client
             // (`process_mrange` returns early when clustered), so these
             // samples never cross the network and compressing them would
@@ -1117,8 +1199,12 @@ impl DenseGroupTable {
 /// The bucket rows of one member series, ascending — what the merge would have pulled from
 /// its iterator, materialised so the decode can run on any thread while the fold keeps
 /// series order.
-fn series_bucket_rows<M: GroupMember>(meta: &M, range: &RangeOptions) -> Vec<Sample> {
-    meta.samples(range).collect()
+fn series_bucket_rows<M: GroupMember>(
+    meta: &M,
+    range: &RangeOptions,
+    budget: &QueryBudget,
+) -> Vec<Sample> {
+    BudgetedIter::new(meta.samples(range), budget).collect()
 }
 
 /// Folds one group's per-series rows into a table; `None` when a row falls outside the grid
@@ -1144,6 +1230,7 @@ fn get_grouped_samples<M: GroupMember>(
     options: &MRangeOptions,
     grouping_options: &RangeGroupingOptions,
     count: Option<usize>,
+    budget: &QueryBudget,
 ) -> Vec<Sample> {
     // This function gets the raw samples from all series in the group, then applies the grouping
     // reducer across the samples.
@@ -1163,7 +1250,7 @@ fn get_grouped_samples<M: GroupMember>(
     // on it buffering every iterator, which stopped holding once the merge was corrected.
     let iterators = series_metas
         .iter()
-        .map(|meta| meta.samples(&options.range))
+        .map(|meta| BudgetedIter::new(meta.samples(&options.range), budget))
         .collect::<Vec<_>>();
 
     let multi_iter = KWayMerge::new(iterators);
@@ -1181,6 +1268,7 @@ fn get_grouped_rows<M: GroupMember>(
     options: &MRangeOptions,
     grouping_options: &RangeGroupingOptions,
     count: Option<usize>,
+    budget: &QueryBudget,
 ) -> Vec<MultiSample> {
     let columns = options
         .range
@@ -1193,7 +1281,7 @@ fn get_grouped_rows<M: GroupMember>(
     // reduced rows below.
     let iterators = series_metas
         .iter()
-        .map(|meta| meta.rows(&options.range))
+        .map(|meta| BudgetedIter::new(meta.rows(&options.range), budget))
         .collect::<Vec<_>>();
 
     let multi_iter = KWayMerge::new(iterators);
@@ -1457,13 +1545,13 @@ pub(crate) fn local_mrange_query<R>(
     ctx: &Context,
     options: &MRangeOptions,
     contended: bool,
+    budget: &QueryBudget,
     reserve: impl FnOnce() -> Option<R>,
 ) -> ValkeyResult<LocalMRange<R>> {
     if options.filters.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
-    let budget = QueryBudget::from_config();
-    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
+    let series_guards = series_by_selectors(ctx, &options.filters, None, budget)?;
     let slot = if contended || estimated_defer_work(&series_guards, options) >= DEFER_MIN_WORK {
         reserve()
     } else {
@@ -1480,8 +1568,15 @@ pub(crate) fn local_mrange_query<R>(
                 latest: get_latest(&options.range, ctx, guard),
             })
             .collect();
-        return process_mrange(metas, options.clone(), MRangeScope::Client, None, &|| false)
-            .map(LocalMRange::Answered);
+        return process_mrange(
+            metas,
+            options.clone(),
+            MRangeScope::Client,
+            None,
+            &|| false,
+            budget,
+        )
+        .map(LocalMRange::Answered);
     };
     let snapshots = match group_member_options(options) {
         Some(member_options) => snapshot_series(ctx, &series_guards, &member_options, None),
@@ -1597,12 +1692,12 @@ pub(crate) fn snapshot_shard_mrange(
     ctx: &Context,
     options: &MRangeOptions,
     limit: Option<SampleLimit>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<SnapshotSeries>> {
     if options.filters.is_empty() {
         return Err(ValkeyError::Str(error_consts::MISSING_FILTER));
     }
-    let budget = QueryBudget::from_config();
-    let series_guards = series_by_selectors(ctx, &options.filters, None, &budget)?;
+    let series_guards = series_by_selectors(ctx, &options.filters, None, budget)?;
     // Under GROUPBY the coordinator labels a group from its key, reducer and sources only;
     // a member's own labels would be copied under the lock just to be dropped.
     if options.grouping.is_some() && (options.with_labels || !options.selected_labels.is_empty()) {
@@ -1623,6 +1718,7 @@ pub(crate) fn decode_shard_snapshots(
     limit: Option<SampleLimit>,
     compress: bool,
     expired: &(dyn Fn() -> bool + Sync),
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     let work = series
         .iter()
@@ -1631,12 +1727,12 @@ pub(crate) fn decode_shard_snapshots(
     let threads = request_par_threads(series.len(), work_with_encoding(work, compress));
     // The decode runs after the lock is released, so it is where a requester that
     // has given up stops this share, as `handle_non_grouped` does under the lock.
-    let deadline = ReadDeadline::new(expired);
+    let deadline = ReadDeadline::new(expired, budget);
     let decode_one = |s: SnapshotSeries| {
         if deadline.passed() {
             return MRangeSeriesResult::default();
         }
-        decode_snapshot(s, options, limit, compress)
+        decode_snapshot(s, options, limit, compress, budget)
     };
     let items: Vec<MRangeSeriesResult> = if threads == 1 {
         series.into_iter().map(decode_one).collect()
@@ -1662,8 +1758,9 @@ pub(crate) fn snapshot_shard_group_partials(
     ctx: &Context,
     options: &MRangeOptions,
     limit: Option<SampleLimit>,
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<SnapshotSeries>> {
-    snapshot_shard_mrange(ctx, options, group_member_limit(options, limit))
+    snapshot_shard_mrange(ctx, options, group_member_limit(options, limit), budget)
 }
 
 /// What of a group member's own window a group COUNT of `limit` needs copied. COUNT applies
@@ -1686,6 +1783,7 @@ pub(crate) fn decode_group_partials(
     reducer: &PartialReducer,
     limit: Option<SampleLimit>,
     expired: &(dyn Fn() -> bool + Sync),
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<GroupPartialsResult>> {
     let mut grouped: AHashMap<String, Vec<SnapshotSeries>> = AHashMap::new();
     for mut s in series {
@@ -1711,7 +1809,7 @@ pub(crate) fn decode_group_partials(
     let threads = request_par_threads(grouped.len(), work);
     // As in `process_mrange_group_partials`: a requester that has given up stops the
     // reduce between groups, and the share answers with the error.
-    let deadline = ReadDeadline::new(expired);
+    let deadline = ReadDeadline::new(expired, budget);
     let reduce_group = |(label_value, members): (String, Vec<SnapshotSeries>)| {
         if deadline.passed() {
             return GroupPartialsResult {
@@ -1731,13 +1829,14 @@ pub(crate) fn decode_group_partials(
             let iterators = members
                 .iter()
                 .map(|s| {
-                    create_row_iterator_from_base(
+                    let rows = create_row_iterator_from_base(
                         s.snapshot.sample_iter(false),
                         &options.range,
                         s.latest,
                         s.empty_fill,
                         false,
-                    )
+                    );
+                    BudgetedIter::new(rows, budget)
                 })
                 .collect();
             let (timestamps, states) = reduce_group_rows(iterators, reducer, columns, limit);
@@ -1746,13 +1845,14 @@ pub(crate) fn decode_group_partials(
             let iterators = members
                 .iter()
                 .map(|s| {
-                    create_range_iterator_from_base(
+                    let samples = create_range_iterator_from_base(
                         s.snapshot.sample_iter(false),
                         &options.range,
                         s.latest,
                         false,
                         s.empty_fill,
-                    )
+                    );
+                    BudgetedIter::new(samples, budget)
                 })
                 .collect();
             let (timestamps, states) = reduce_group_samples(iterators, reducer, limit);
@@ -1789,6 +1889,7 @@ fn decode_snapshot(
     options: &MRangeOptions,
     limit: Option<SampleLimit>,
     compress: bool,
+    budget: &QueryBudget,
 ) -> MRangeSeriesResult {
     if s.rts_empty {
         let is_multi = options
@@ -1815,14 +1916,16 @@ fn decode_snapshot(
     {
         let rows = match limit {
             // The newest rows, read from the end of the window as the live path reads them.
-            Some(SampleLimit::Tail(count)) => create_row_tail_iterator_from_snapshot(
-                &s.snapshot,
-                &options.range,
-                s.latest,
-                count,
-                s.empty_fill,
-            )
-            .collect(),
+            Some(SampleLimit::Tail(count)) => {
+                let iter = create_row_tail_iterator_from_snapshot(
+                    &s.snapshot,
+                    &options.range,
+                    s.latest,
+                    count,
+                    s.empty_fill,
+                );
+                BudgetedIter::new(iter, budget).collect()
+            }
             limit => {
                 let iter = create_row_iterator_from_snapshot(
                     &s.snapshot,
@@ -1832,8 +1935,8 @@ fn decode_snapshot(
                     options.is_reverse,
                 );
                 match limit {
-                    Some(limit) => limit.apply(iter).collect(),
-                    None => iter.collect(),
+                    Some(limit) => BudgetedIter::new(limit.apply(iter), budget).collect(),
+                    None => BudgetedIter::new(iter, budget).collect(),
                 }
             }
         };
@@ -1849,14 +1952,16 @@ fn decode_snapshot(
     // decode, descending for a non-aggregated reverse query, and from the end of the
     // window for a newest-first COUNT.
     let samples: Vec<Sample> = match limit {
-        Some(SampleLimit::Tail(count)) => create_range_tail_iterator_from_snapshot(
-            &s.snapshot,
-            &options.range,
-            s.latest,
-            count,
-            s.empty_fill,
-        )
-        .collect(),
+        Some(SampleLimit::Tail(count)) => {
+            let iter = create_range_tail_iterator_from_snapshot(
+                &s.snapshot,
+                &options.range,
+                s.latest,
+                count,
+                s.empty_fill,
+            );
+            BudgetedIter::new(iter, budget).collect()
+        }
         limit => {
             let iter = create_range_iterator_from_snapshot(
                 &s.snapshot,
@@ -1866,8 +1971,8 @@ fn decode_snapshot(
                 s.empty_fill,
             );
             match limit {
-                Some(limit) => limit.apply(iter).collect(),
-                None => iter.collect(),
+                Some(limit) => BudgetedIter::new(limit.apply(iter), budget).collect(),
+                None => BudgetedIter::new(iter, budget).collect(),
             }
         }
     };
@@ -1896,10 +2001,11 @@ pub(crate) fn decode_snapshot_series(
     series: Vec<SnapshotSeries>,
     options: &MRangeOptions,
     expired: &(dyn Fn() -> bool + Sync),
+    budget: &QueryBudget,
 ) -> ValkeyResult<Vec<MRangeSeriesResult>> {
     if options.grouping.is_some() {
         // The live path's reduce, with snapshots for members.
-        let deadline = ReadDeadline::new(expired);
+        let deadline = ReadDeadline::new(expired, budget);
         let items = handle_grouping(series, options.clone(), &deadline)?;
         let mut items = deadline.finish(items)?;
         sort_mrange_results(&mut items, true);
@@ -1907,7 +2013,7 @@ pub(crate) fn decode_snapshot_series(
     }
     // The shard decode with nothing pushed down: COUNT and the direction are in `options`,
     // and the samples go straight to the reply.
-    let mut items = decode_shard_snapshots(series, options, None, false, expired)?;
+    let mut items = decode_shard_snapshots(series, options, None, false, expired, budget)?;
     sort_mrange_results(&mut items, false);
     Ok(items)
 }
@@ -1917,7 +2023,25 @@ mod tests {
     use super::*;
     use crate::aggregators::AggregationType;
     use crate::series::TimeSeries;
+    use crate::series::query_budget::QueryLimits;
     use crate::series::request_types::{AggregationOptions, AggregatorConfig};
+    use std::sync::LazyLock;
+
+    /// A budget for tests that are not about limits.
+    fn unbudgeted() -> &'static QueryBudget {
+        static UNBUDGETED: LazyLock<QueryBudget> = LazyLock::new(QueryBudget::unlimited);
+        &UNBUDGETED
+    }
+
+    fn sample_limit(max_samples: u64, enforcing: bool) -> QueryBudget {
+        QueryBudget::with_limits(
+            QueryLimits {
+                max_samples,
+                ..QueryLimits::unlimited()
+            },
+            enforcing,
+        )
+    }
 
     fn make_series(samples: &[(i64, f64)]) -> TimeSeries {
         let mut series = TimeSeries::default();
@@ -1996,12 +2120,12 @@ mod tests {
             Sample::new(30, 30.0),
         ];
         assert_eq!(
-            get_grouped_samples(&members, &options, &grouping, None),
+            get_grouped_samples(&members, &options, &grouping, None, unbudgeted()),
             expected
         );
         options.is_reverse = true;
         assert_eq!(
-            get_grouped_samples(&members, &options, &grouping, Some(2)),
+            get_grouped_samples(&members, &options, &grouping, Some(2), unbudgeted()),
             expected.into_iter().rev().take(2).collect::<Vec<_>>()
         );
     }
@@ -2020,7 +2144,7 @@ mod tests {
         options.range.aggregation.as_mut().unwrap().aggregations =
             smallvec::smallvec![AggregationType::Twa.into(), AggregationType::Avg.into()];
         options.is_reverse = true;
-        let rows = get_grouped_rows(&members, &options, &grouping, Some(2));
+        let rows = get_grouped_rows(&members, &options, &grouping, Some(2), unbudgeted());
         assert_eq!(rows[0].timestamp, 30);
         assert_eq!(rows[0].values.as_slice(), &[90.0, 90.0]);
         assert_eq!(rows[1].timestamp, 20);
@@ -2053,6 +2177,7 @@ mod tests {
             MRangeScope::RemoteShard,
             None,
             &|| true,
+            unbudgeted(),
         );
 
         match result {
@@ -2076,6 +2201,7 @@ mod tests {
             MRangeScope::RemoteShard,
             None,
             &|| false,
+            unbudgeted(),
         )
         .unwrap();
 
@@ -2085,12 +2211,12 @@ mod tests {
     /// Time running out after the last series is not abandonment: the read is done.
     #[test]
     fn a_finished_read_is_answered_however_late() {
-        let deadline = ReadDeadline::new(&|| true);
+        let deadline = ReadDeadline::new(&|| true, unbudgeted());
         assert!(deadline.finish(()).is_ok(), "nothing was skipped");
         assert!(deadline.passed());
         assert!(deadline.finish(()).is_err());
 
-        let none = ReadDeadline::new(&|| false);
+        let none = ReadDeadline::new(&|| false, unbudgeted());
         assert!(!none.passed());
         assert!(none.finish(()).is_ok());
     }
@@ -2115,16 +2241,26 @@ mod tests {
         };
 
         // Default: every matched series is reported, empty payload included.
-        let results = process_mrange(metas(), options.clone(), MRangeScope::Client, None, &|| {
-            false
-        })
+        let results = process_mrange(
+            metas(),
+            options.clone(),
+            MRangeScope::Client,
+            None,
+            &|| false,
+            unbudgeted(),
+        )
         .unwrap();
         assert_eq!(keys_of(&results), vec!["n", "s", "u"]);
 
         options.exclude_empty = true;
-        let results = process_mrange(metas(), options.clone(), MRangeScope::Client, None, &|| {
-            false
-        })
+        let results = process_mrange(
+            metas(),
+            options.clone(),
+            MRangeScope::Client,
+            None,
+            &|| false,
+            unbudgeted(),
+        )
         .unwrap();
         assert_eq!(
             keys_of(&results),
@@ -2139,14 +2275,22 @@ mod tests {
             MRangeScope::RemoteShard,
             None,
             &|| false,
+            unbudgeted(),
         )
         .unwrap();
         assert_eq!(keys_of(&results), vec!["n", "s"]);
 
         // A value filter that removes every sample makes a series empty too.
         options.range.value_filter = Some(crate::series::ValueFilter::new(0.0, 200.0).unwrap());
-        let results =
-            process_mrange(metas(), options, MRangeScope::Client, None, &|| false).unwrap();
+        let results = process_mrange(
+            metas(),
+            options,
+            MRangeScope::Client,
+            None,
+            &|| false,
+            unbudgeted(),
+        )
+        .unwrap();
         assert_eq!(
             keys_of(&results),
             vec!["s"],
@@ -2169,9 +2313,15 @@ mod tests {
         for is_reverse in [false, true] {
             options.is_reverse = is_reverse;
             let metas = vec![meta(&in_range, "s", None), meta(&out_of_range, "u", None)];
-            let results =
-                process_mrange(metas, options.clone(), MRangeScope::Client, None, &|| false)
-                    .unwrap();
+            let results = process_mrange(
+                metas,
+                options.clone(),
+                MRangeScope::Client,
+                None,
+                &|| false,
+                unbudgeted(),
+            )
+            .unwrap();
             assert_eq!(keys_of(&results), vec!["s"], "reverse={is_reverse}");
             assert_eq!(rows_of(&results[0]).len(), 2);
         }
@@ -2198,7 +2348,7 @@ mod tests {
             options,
             MRangeScope::Client,
             None,
-            &ReadDeadline::new(&|| false),
+            &ReadDeadline::new(&|| false, unbudgeted()),
         );
         sort_mrange_results(&mut results, false);
 
@@ -2229,8 +2379,12 @@ mod tests {
         });
 
         let metas = vec![meta(&s1, "a", Some("us")), meta(&s2, "b", Some("us"))];
-        let results =
-            handle_grouping(metas, options.clone(), &ReadDeadline::new(&|| false)).unwrap();
+        let results = handle_grouping(
+            metas,
+            options.clone(),
+            &ReadDeadline::new(&|| false, unbudgeted()),
+        )
+        .unwrap();
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].key, b"region=us");
@@ -2245,7 +2399,8 @@ mod tests {
         options.is_reverse = true;
         options.range.count = Some(2);
         let metas = vec![meta(&s1, "a", Some("us")), meta(&s2, "b", Some("us"))];
-        let results = handle_grouping(metas, options, &ReadDeadline::new(&|| false)).unwrap();
+        let results =
+            handle_grouping(metas, options, &ReadDeadline::new(&|| false, unbudgeted())).unwrap();
         let rows = rows_of(&results[0]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].timestamp, 200);
@@ -2377,7 +2532,12 @@ mod tests {
         let s2 = make_series(&[(0, 8.0), (120, 12.0), (250, 7.0)]);
         let metas = || vec![meta(&s1, "a", Some("us")), meta(&s2, "b", Some("us"))];
         let samples = |options: MRangeOptions| {
-            let results = handle_grouping(metas(), options, &ReadDeadline::new(&|| false)).unwrap();
+            let results = handle_grouping(
+                metas(),
+                options,
+                &ReadDeadline::new(&|| false, unbudgeted()),
+            )
+            .unwrap();
             assert_eq!(results.len(), 1);
             match &results[0].data {
                 SeriesResultData::Chunk(chunk) => {
@@ -2553,14 +2713,16 @@ mod tests {
                             }
                         })
                         .collect();
-                    let deferred = decode_snapshot_series(snapshots, &options, &|| false).unwrap();
+                    let deferred =
+                        decode_snapshot_series(snapshots, &options, &|| false, unbudgeted())
+                            .unwrap();
                     let metas = vec![meta(&s1, "a", None), meta(&s2, "b", None)];
                     let mut live = handle_non_grouped(
                         metas,
                         options.clone(),
                         MRangeScope::Client,
                         None,
-                        &ReadDeadline::new(&|| false),
+                        &ReadDeadline::new(&|| false, unbudgeted()),
                     );
                     sort_mrange_results(&mut live, false);
 
@@ -2640,13 +2802,25 @@ mod tests {
                                 })
                                 .collect()
                         };
-                        let mut shard =
-                            decode_shard_snapshots(snapshots(), &options, limit, true, &|| false)
-                                .unwrap();
+                        let mut shard = decode_shard_snapshots(
+                            snapshots(),
+                            &options,
+                            limit,
+                            true,
+                            &|| false,
+                            unbudgeted(),
+                        )
+                        .unwrap();
                         // The local share skips the wire encoding: same samples, never compressed.
-                        let mut local =
-                            decode_shard_snapshots(snapshots(), &options, limit, false, &|| false)
-                                .unwrap();
+                        let mut local = decode_shard_snapshots(
+                            snapshots(),
+                            &options,
+                            limit,
+                            false,
+                            &|| false,
+                            unbudgeted(),
+                        )
+                        .unwrap();
                         assert!(local.iter().all(|r| matches!(
                             r.data,
                             SeriesResultData::Chunk(TimeSeriesChunk::Uncompressed(_))
@@ -2661,7 +2835,7 @@ mod tests {
                             options.clone(),
                             MRangeScope::RemoteShard,
                             limit,
-                            &ReadDeadline::new(&|| false),
+                            &ReadDeadline::new(&|| false, unbudgeted()),
                         );
                         if exclude_empty {
                             live.retain(|item| !item.data.is_empty());
@@ -2710,7 +2884,8 @@ mod tests {
             rts_empty: false,
             group_label_value: None,
         }];
-        let result = decode_shard_snapshots(snapshots, &options, None, true, &|| true);
+        let result =
+            decode_shard_snapshots(snapshots, &options, None, true, &|| true, unbudgeted());
         assert!(result.is_err());
     }
 
@@ -2729,7 +2904,8 @@ mod tests {
         let run = |scope| {
             let metas = vec![meta(&s1, "a", None), meta(&s2, "b", None)];
             let mut results =
-                process_mrange(metas, options.clone(), scope, None, &|| false).unwrap();
+                process_mrange(metas, options.clone(), scope, None, &|| false, unbudgeted())
+                    .unwrap();
             sort_mrange_results(&mut results, false);
             results
         };
@@ -2886,9 +3062,15 @@ mod tests {
                                 group_label_value: group.map(String::from),
                             })
                             .collect();
-                        let mut copied =
-                            decode_group_partials(snapshots, &options, &reducer, limit, &|| false)
-                                .unwrap();
+                        let mut copied = decode_group_partials(
+                            snapshots,
+                            &options,
+                            &reducer,
+                            limit,
+                            &|| false,
+                            unbudgeted(),
+                        )
+                        .unwrap();
                         copied.sort_by(|a, b| a.group_label_value.cmp(&b.group_label_value));
 
                         let mut groups: Vec<(&str, Vec<(&TimeSeries, &str)>)> = Vec::new();
@@ -3033,6 +3215,7 @@ mod tests {
                                     &reducer,
                                     Some(limit),
                                     &|| false,
+                                    unbudgeted(),
                                 )
                                 .unwrap();
                                 assert_eq!(got.len(), 1, "{case}");
@@ -3219,6 +3402,7 @@ mod tests {
                                     Some(limit),
                                     false,
                                     &|| false,
+                                    unbudgeted(),
                                 )
                                 .unwrap();
                                 let metas = fixtures
@@ -3236,7 +3420,7 @@ mod tests {
                                     options.clone(),
                                     MRangeScope::Client,
                                     Some(limit),
-                                    &ReadDeadline::new(&|| false),
+                                    &ReadDeadline::new(&|| false, unbudgeted()),
                                 );
                                 sort_mrange_results(&mut shard, false);
                                 sort_mrange_results(&mut live, false);
@@ -3298,9 +3482,11 @@ mod tests {
                     .collect()
             };
 
-            let answered = decode_snapshot_series(snapshots(), &options, &|| false).unwrap();
+            let answered =
+                decode_snapshot_series(snapshots(), &options, &|| false, unbudgeted()).unwrap();
             assert!(!answered.is_empty(), "grouped={grouped}");
-            let err = decode_snapshot_series(snapshots(), &options, &|| true).unwrap_err();
+            let err =
+                decode_snapshot_series(snapshots(), &options, &|| true, unbudgeted()).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 error_consts::FANOUT_REQUESTER_GAVE_UP,
@@ -3344,7 +3530,8 @@ mod tests {
                             })
                             .collect();
                         let deferred =
-                            decode_snapshot_series(snapshots, &options, &|| false).unwrap();
+                            decode_snapshot_series(snapshots, &options, &|| false, unbudgeted())
+                                .unwrap();
                         let metas = fixtures
                             .iter()
                             .map(|(series, key)| meta(series, key, None))
@@ -3355,6 +3542,7 @@ mod tests {
                             MRangeScope::Client,
                             None,
                             &|| false,
+                            unbudgeted(),
                         )
                         .unwrap();
                         let case = format!(
@@ -3519,8 +3707,13 @@ mod tests {
                                     snapshot
                                 })
                                 .collect();
-                            let deferred =
-                                decode_snapshot_series(snapshots, &options, &|| false).unwrap();
+                            let deferred = decode_snapshot_series(
+                                snapshots,
+                                &options,
+                                &|| false,
+                                unbudgeted(),
+                            )
+                            .unwrap();
 
                             let metas = fixtures
                                 .iter()
@@ -3535,7 +3728,7 @@ mod tests {
                             let mut live = handle_grouping(
                                 metas,
                                 options.clone(),
-                                &ReadDeadline::new(&|| false),
+                                &ReadDeadline::new(&|| false, unbudgeted()),
                             )
                             .unwrap();
                             sort_mrange_results(&mut live, true);
@@ -3624,8 +3817,15 @@ mod tests {
                 meta(&unlabelled, "c", None),
             ]
         };
-        let sent =
-            process_mrange(metas(), grouped, MRangeScope::RemoteShard, None, &|| false).unwrap();
+        let sent = process_mrange(
+            metas(),
+            grouped,
+            MRangeScope::RemoteShard,
+            None,
+            &|| false,
+            unbudgeted(),
+        )
+        .unwrap();
         assert_eq!(keys_of(&sent), vec!["a", "b"]);
         let groups: Vec<_> = sent
             .iter()
@@ -3633,8 +3833,102 @@ mod tests {
             .collect();
         assert!(groups.contains(&Some("us")) && groups.contains(&Some("")));
 
-        let sent =
-            process_mrange(metas(), plain, MRangeScope::RemoteShard, None, &|| false).unwrap();
+        let sent = process_mrange(
+            metas(),
+            plain,
+            MRangeScope::RemoteShard,
+            None,
+            &|| false,
+            unbudgeted(),
+        )
+        .unwrap();
         assert_eq!(keys_of(&sent), vec!["a", "b", "c"]);
+    }
+
+    fn raw_options() -> MRangeOptions {
+        MRangeOptions {
+            range: RangeOptions::with_range(0, 1_000_000).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_sample_breach<T>(result: ValkeyResult<T>) {
+        let err = result.err().expect("the sample limit must be enforced");
+        assert!(format!("{err:?}").contains("ts-max-query-samples"));
+    }
+
+    #[test]
+    fn query_sample_budget_is_total_across_series_and_multi_aggregation() {
+        let s1 = make_series(&[(0, 1.0), (10, 2.0)]);
+        let s2 = make_series(&[(0, 3.0), (10, 4.0)]);
+        let budget = sample_limit(3, true);
+        assert_sample_breach(process_mrange(
+            vec![meta(&s1, "a", None), meta(&s2, "b", None)],
+            raw_options(),
+            MRangeScope::Client,
+            None,
+            &|| false,
+            &budget,
+        ));
+
+        // Group reduction charges the rows it reads, not the one it yields.
+        for mut options in [multi_options(100), grouped_sum_options(100)] {
+            options.range.date_range =
+                crate::series::TimestampRange::from_timestamps(0, 500).unwrap();
+            options.grouping = Some(RangeGroupingOptions {
+                aggregation: AggregatorConfig::new(AggregationType::Sum, None).unwrap(),
+                group_label: "region".into(),
+            });
+            let budget = sample_limit(1, true);
+            let deadline = ReadDeadline::new(&|| false, &budget);
+            let metas = vec![meta(&s1, "a", Some("us")), meta(&s2, "b", Some("us"))];
+            let results = handle_grouping(metas, options, &deadline).unwrap();
+            assert_sample_breach(deadline.finish(results));
+        }
+    }
+
+    #[test]
+    fn sample_budget_covers_the_deferred_and_shard_decodes() {
+        let series = make_series(&[(0, 1.0), (10, 2.0), (20, 3.0)]);
+        let options = raw_options();
+        let snapshots = || vec![snapshot_one(&series, b"a".to_vec(), None, &options, None)];
+
+        let budget = sample_limit(2, true);
+        assert_sample_breach(decode_snapshot_series(
+            snapshots(),
+            &options,
+            &|| false,
+            &budget,
+        ));
+        let budget = sample_limit(2, true);
+        assert_sample_breach(decode_shard_snapshots(
+            snapshots(),
+            &options,
+            None,
+            true,
+            &|| false,
+            &budget,
+        ));
+
+        // Exactly at the limit, and over it in warn mode, the read is answered in full.
+        for budget in [sample_limit(3, true), sample_limit(2, false)] {
+            let results =
+                decode_snapshot_series(snapshots(), &options, &|| false, &budget).unwrap();
+            assert_eq!(keys_of(&results), vec!["a"]);
+            assert_eq!(budget.stats().samples, 3);
+        }
+    }
+
+    #[test]
+    fn sample_budget_stops_a_long_series_within_one_batch() {
+        let budget = sample_limit(10, true);
+        let taken = BudgetedIter::new(0..1_000_000, &budget).count();
+        assert_eq!(taken as u64, SAMPLE_CHARGE_BATCH);
+        assert!(budget.check_breach().is_err());
+
+        // A consumer that stops early is charged for what it took.
+        let budget = sample_limit(0, true);
+        assert_eq!(BudgetedIter::new(0..100, &budget).take(7).count(), 7);
+        assert_eq!(budget.stats().samples, 7);
     }
 }

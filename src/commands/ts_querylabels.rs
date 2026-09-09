@@ -46,7 +46,7 @@ pub fn ts_querylabels_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResul
     // A large read runs on the analysis lane, which gives the module lock back between
     // batches, so the main thread keeps serving other clients. The lane reads through the
     // caller's ACL user, so unreadable series are omitted per series exactly as inline.
-    let budget = QueryBudget::from_config();
+    let budget = QueryBudget::from_config_for_filters(&options.matchers);
     match schedule_series_read(
         ctx,
         query_labels_selection(&options.matchers),

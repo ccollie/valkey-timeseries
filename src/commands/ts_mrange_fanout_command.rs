@@ -24,6 +24,7 @@ use crate::series::mrange::{
     process_mrange_group_partials, process_mrange_query, snapshot_shard_group_partials,
     snapshot_shard_mrange, sort_mrange_results,
 };
+use crate::series::query_budget::QueryBudget;
 use crate::series::request_types::{
     MRangeOptions, MRangeSeriesResult, RangeGroupingOptions, SeriesResultData,
 };
@@ -170,6 +171,7 @@ impl FanoutClientCommand for MRangeFanoutCommand {
         let apply_group_reduce = req.apply_group_reduce;
         let mut options: MRangeOptions = req.try_into()?;
         let limit = prepare_shard_range(&mut options);
+        let budget = QueryBudget::from_config_for_filters(&options.filters);
 
         if apply_group_reduce && options.grouping.is_some() {
             // GROUPBY/REDUCE push-down: pre-reduce local group members per
@@ -182,12 +184,12 @@ impl FanoutClientCommand for MRangeFanoutCommand {
                 let (_, reducer) = group_partial_reducer(&options)?;
                 let snapshots = {
                     let ctx = ctx.lock_unexpired()?;
-                    snapshot_shard_group_partials(&ctx, &options, limit)?
+                    snapshot_shard_group_partials(&ctx, &options, limit, &budget)?
                 };
-                decode_group_partials(snapshots, &options, &reducer, limit, &expired)?
+                decode_group_partials(snapshots, &options, &reducer, limit, &expired, &budget)?
             } else {
                 let ctx = ctx.lock_unexpired()?;
-                process_mrange_group_partials(&ctx, options, limit, &expired)?
+                process_mrange_group_partials(&ctx, options, limit, &expired, &budget)?
             };
             // Partials are small and already in their wire shape; nothing to skip.
             return Ok(MRangeShare::Wire(MultiRangeResponse {
@@ -214,12 +216,19 @@ impl FanoutClientCommand for MRangeFanoutCommand {
         let series = if is_snapshot_answerable(&options) {
             let snapshots = {
                 let ctx = ctx.lock_unexpired()?;
-                snapshot_shard_mrange(&ctx, &options, limit)?
+                snapshot_shard_mrange(&ctx, &options, limit, &budget)?
             };
-            decode_shard_snapshots(snapshots, &options, limit, scope.compress(), &expired)?
+            decode_shard_snapshots(
+                snapshots,
+                &options,
+                limit,
+                scope.compress(),
+                &expired,
+                &budget,
+            )?
         } else {
             let ctx = ctx.lock_unexpired()?;
-            process_mrange_query(&ctx, options, scope, limit, &expired)?
+            process_mrange_query(&ctx, options, scope, limit, &expired, &budget)?
         };
 
         if ctx.is_local_share() {
