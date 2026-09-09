@@ -16,6 +16,7 @@ use crate::parser::{
     timestamp::parse_timestamp as parse_timestamp_internal, timestamp::timestamp_error,
 };
 use crate::series::chunks::{ChunkEncoding, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
+use crate::series::query_budget::record_filters_per_command_rejection;
 use crate::series::request_types::{
     AggregationOptions, AggregatorConfig, MAX_AGGREGATIONS, MRangeOptions, MatchFilterOptions,
     MetaDateRangeFilter, NRangeOptions, RangeGroupingOptions, RangeOptions, ValueComparisonFilter,
@@ -799,6 +800,7 @@ fn check_filter_count(selectors: &[SeriesSelector]) -> ValkeyResult<()> {
         total += selector.matcher_count();
         // Bail on the first overrun rather than summing a pathological list to completion.
         if total > limit {
+            record_filters_per_command_rejection();
             return Err(ValkeyError::Str(error_consts::TOO_MANY_FILTERS));
         }
     }

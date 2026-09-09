@@ -1,6 +1,6 @@
 //! The module's `INFO` sections: `ts_index`, `ts_compaction`, `ts_rdb`, `ts_blocked_read`,
-//! `ts_string_interning`, `ts_task`, `ts_asm`, `ts_index_reconciliation`, `ts_fanout` and
-//! `ts_chunk`.
+//! `ts_string_interning`, `ts_task`, `ts_asm`, `ts_index_reconciliation`, `ts_fanout`,
+//! `ts_chunk` and `ts_query_limits`.
 //!
 //! Module sections are emitted only for an explicit `INFO modules`, `INFO everything`, or
 //! `INFO <section>`; bare `INFO` and `INFO all` omit them. Section selection is checked before
@@ -13,6 +13,7 @@ use crate::common::metrics::{self, MetricValue, Section};
 use crate::series::index::{
     IndexCounts, MeasuredIndexMemory, index_counts_by_db, measured_index_memory, roaring_heap_bytes,
 };
+use crate::series::query_limit_counters;
 use metered::Scalar;
 use valkey_module::{
     InfoContext, InfoContextBuilderFieldBottomLevelValue as InfoValue, Status, ValkeyResult, raw,
@@ -21,7 +22,7 @@ use valkey_module_macros::info_command_handler;
 
 /// `INFO ts_index`, `INFO ts_compaction`, `INFO ts_rdb`, `INFO ts_blocked_read`,
 /// `INFO ts_string_interning`, `INFO ts_task`, `INFO ts_asm`, `INFO ts_index_reconciliation`,
-/// `INFO ts_fanout` and `INFO ts_chunk`.
+/// `INFO ts_fanout`, `INFO ts_chunk` and `INFO ts_query_limits`.
 ///
 /// The sections are declared without the module name; the server prefixes each with it, so they
 /// land as `# ts_index`, `# ts_compaction`, `# ts_rdb` and so on, with every field prefixed
@@ -80,6 +81,8 @@ enum InfoSection {
     Index,
     /// A `TS._DEBUG METRICS` section, mirrored under its own name.
     Metrics(Section),
+    /// `ts_query_limits`: cumulative query-limit decisions since module load.
+    QueryLimits,
 }
 
 /// Every section, in emission order.
@@ -94,6 +97,7 @@ const SECTIONS: &[InfoSection] = &[
     InfoSection::Metrics(Section::IndexReconciliation),
     InfoSection::Metrics(Section::Fanout),
     InfoSection::Metrics(Section::Chunk),
+    InfoSection::QueryLimits,
 ];
 
 impl InfoSection {
@@ -101,6 +105,7 @@ impl InfoSection {
         match self {
             InfoSection::Index => "index",
             InfoSection::Metrics(section) => section.as_str(),
+            InfoSection::QueryLimits => "query_limits",
         }
     }
 
@@ -120,6 +125,7 @@ impl InfoSection {
     ///   atomic byte count, both read without creating the pool (zero before its first string).
     /// - `fanout`: counters, and two map sizes read the same way, without a guard and without
     ///   creating the maps.
+    /// - `query_limits`: plain counters, outside the metrics registry.
     /// - `clustermap`, `exec`: not mirrored, so not audited; not safe until they are.
     ///
     /// The mirrored metrics are read through metered's registry, which takes no lock either, and
@@ -127,6 +133,7 @@ impl InfoSection {
     const fn crash_safe(self) -> bool {
         match self {
             InfoSection::Index => false,
+            InfoSection::QueryLimits => true,
             InfoSection::Metrics(section) => match section {
                 Section::Compaction
                 | Section::Rdb
@@ -154,7 +161,7 @@ impl InfoSection {
     /// holds for [`Self::fields`].
     fn readable_in_crash_report(self) -> bool {
         match self {
-            InfoSection::Index => true,
+            InfoSection::Index | InfoSection::QueryLimits => true,
             InfoSection::Metrics(_) => metrics::registries_built(),
         }
     }
@@ -162,6 +169,7 @@ impl InfoSection {
     fn fields(self, for_crash_report: bool) -> Vec<(String, InfoValue)> {
         match self {
             InfoSection::Index => index_fields(),
+            InfoSection::QueryLimits => query_limit_fields(),
             InfoSection::Metrics(section) if for_crash_report => {
                 // Never builds the registries; checked built before the section was opened.
                 info_fields_from(metrics::current_if_built(&[section]).unwrap_or_default())
@@ -212,6 +220,38 @@ fn index_fields() -> Vec<(String, InfoValue)> {
     ));
     fields.extend(per_db_fields(&counts, &measured));
     fields
+}
+
+/// `ts_query_limits`: how often each query limit was exceeded.
+fn query_limit_fields() -> Vec<(String, InfoValue)> {
+    let counters = query_limit_counters();
+    [
+        (
+            "matched_series_rejections_total",
+            counters.matched_series_rejections,
+        ),
+        (
+            "query_samples_rejections_total",
+            counters.query_samples_rejections,
+        ),
+        (
+            "scan_budget_rejections_total",
+            counters.scan_budget_rejections,
+        ),
+        ("timeout_rejections_total", counters.timeout_rejections),
+        (
+            "filters_per_command_rejections_total",
+            counters.filters_per_command_rejections,
+        ),
+        (
+            "regex_length_rejections_total",
+            counters.regex_length_rejections,
+        ),
+        ("warn_only_breaches_total", counters.warn_only_breaches),
+    ]
+    .into_iter()
+    .map(|(name, count)| (name.to_owned(), count.into()))
+    .collect()
 }
 
 /// One `index_db<N>` field per database holding an index, in the shape of the server's

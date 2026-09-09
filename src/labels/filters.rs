@@ -861,6 +861,14 @@ impl SeriesSelector {
         self.groups().map(|group| group.len()).sum()
     }
 
+    /// Heuristic planning cost, summed across every conjunction and OR branch.
+    pub(crate) fn estimated_cost(&self) -> usize {
+        self.groups()
+            .flat_map(|group| group.iter())
+            .map(LabelFilter::cost)
+            .sum()
+    }
+
     /// True if this selector on its own restricts the search to a bounded set of series,
     /// rather than requiring a full keyspace scan.
     ///

@@ -125,6 +125,7 @@ fn regex_predicate(
 fn check_regex_length(expr: &str) -> ParseResult<()> {
     let limit = crate::config::max_regex_length();
     if expr.len() > limit {
+        crate::series::query_budget::record_regex_length_rejection();
         return Err(ParseError::RegexTooLong(expr.len(), limit));
     }
     Ok(())

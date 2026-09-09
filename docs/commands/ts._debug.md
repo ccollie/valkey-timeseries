@@ -47,6 +47,7 @@ TS._DEBUG <subcommand> [arguments]</subcommand>
 | `INFLIGHT`        | List this node's fan-out requests still waiting on peers |
 | `PEER_REQUESTS`   | Count, or list with `VERBOSE`, the fan-out requests this node is serving for peers (cluster mode only) |
 | `QUERYINDEX`      | Query this node's local index only, without cluster fan-out |
+| `QUERYSTATS`      | Plan a `TS.QUERYINDEX` argument list against this node's index, without opening keys, and report `scannedValues`, `matchedSeries`, `estimatedCost` and `elapsedUs` |
 | `LIST_CONFIGS`    | List module configuration parameters and current values |
 | `PANIC_NEXT_ANALYSIS_JOB` | Make the next background analysis job (`TS.OUTLIERS` on a large range) panic, to test that its client still gets an error reply |
 

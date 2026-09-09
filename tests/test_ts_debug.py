@@ -270,6 +270,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-max-query-samples',
             'ts-query-scan-budget',
             'ts-query-timeout-ms',
+            'ts-slow-filter-log-ms',
             'ts-max-filters-per-command',
             'ts-max-regex-length',
             'ts-query-limit-mode',
@@ -306,6 +307,18 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
         """Test TS._DEBUG with an unknown subcommand"""
         with pytest.raises(ResponseError, match="Unknown subcommand.*try HELP"):
             self.client.execute_command('TS._DEBUG', 'INVALID_SUBCOMMAND')
+
+    def test_debug_querystats_plans_without_opening_keys(self):
+        self.set_debug_mode()
+        self.client.execute_command(
+            'TS.CREATE', 'debug:stats', 'LABELS', 'name', 'cpu', 'host', 'one'
+        )
+        result = self.client.execute_command('TS._DEBUG', 'QUERYSTATS', 'name=cpu')
+        stats = {result[i]: result[i + 1] for i in range(0, len(result), 2)}
+        assert stats[b'matchedSeries'] == 1
+        assert stats[b'scannedValues'] == 0
+        assert stats[b'estimatedCost'] > 0
+        assert stats[b'elapsedUs'] >= 0
 
     def test_debug_no_subcommand(self):
         """Test TS._DEBUG without any subcommand"""

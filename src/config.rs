@@ -114,6 +114,12 @@ pub const QUERY_TIMEOUT_MIN_MS: i64 = 0; // 0 = no deadline
 pub const QUERY_TIMEOUT_MAX_MS: i64 = 600_000; // 10 minutes
 pub const QUERY_TIMEOUT_DEFAULT_MS: u64 = 0;
 
+/// `ts-slow-filter-log-ms`: emit a notice for a filtered query whose planning/execution time
+/// reaches this threshold. `0` disables the log.
+pub const SLOW_FILTER_LOG_MIN_MS: i64 = 0;
+pub const SLOW_FILTER_LOG_MAX_MS: i64 = 600_000;
+pub const SLOW_FILTER_LOG_DEFAULT_MS: u64 = 0;
+
 /// `ts-max-filters-per-command`: matchers summed across every selector in one command.
 /// Bounds the multiplier on every per-matcher cost.
 pub const MAX_FILTERS_PER_COMMAND_MIN: i64 = 1;
@@ -494,6 +500,9 @@ static QUERY_SCAN_BUDGET: AtomicI64 = AtomicI64::new(QUERY_SCAN_BUDGET_DEFAULT);
 /// `ts-query-timeout-ms`. `0` means no deadline.
 static QUERY_TIMEOUT_MS: AtomicU64 = AtomicU64::new(QUERY_TIMEOUT_DEFAULT_MS);
 
+/// `ts-slow-filter-log-ms`. `0` disables slow-filter notices.
+static SLOW_FILTER_LOG_MS: AtomicU64 = AtomicU64::new(SLOW_FILTER_LOG_DEFAULT_MS);
+
 /// `ts-max-filters-per-command`. Never zero: the registered minimum is 1.
 static MAX_FILTERS_PER_COMMAND: AtomicI64 = AtomicI64::new(MAX_FILTERS_PER_COMMAND_DEFAULT);
 
@@ -532,6 +541,15 @@ pub fn query_timeout() -> Option<Duration> {
     }
 }
 
+/// `ts-slow-filter-log-ms`. `None` when slow-filter logging is disabled.
+#[inline]
+pub fn slow_filter_log_threshold() -> Option<Duration> {
+    match SLOW_FILTER_LOG_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
+}
+
 /// `ts-max-filters-per-command`, as a count. Always at least 1.
 #[inline]
 pub fn max_filters_per_command() -> usize {
@@ -560,6 +578,8 @@ pub fn query_limit_mode() -> QueryLimitMode {
 
 static QUERY_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-query-timeout-ms"));
+static SLOW_FILTER_LOG_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-slow-filter-log-ms"));
 static QUERY_LIMIT_MODE_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-query-limit-mode"));
 
@@ -795,6 +815,17 @@ fn update_query_timeout(val: &str) -> ValkeyResult<()> {
     Ok(())
 }
 
+fn update_slow_filter_log(val: &str) -> ValkeyResult<()> {
+    let duration = parse_duration_in_range(
+        "ts-slow-filter-log-ms",
+        val,
+        SLOW_FILTER_LOG_MIN_MS,
+        SLOW_FILTER_LOG_MAX_MS,
+    )?;
+    SLOW_FILTER_LOG_MS.store(duration.max(0) as u64, Ordering::SeqCst);
+    Ok(())
+}
+
 fn update_query_limit_mode(val: &str) -> ValkeyResult<()> {
     let mode = QueryLimitMode::try_from(val)?;
     QUERY_LIMITS_ENFORCED.store(mode.is_enforcing(), Ordering::SeqCst);
@@ -1009,6 +1040,10 @@ fn read_query_scan_budget() -> ConfigValue {
 
 fn read_query_timeout() -> ConfigValue {
     ConfigValue::DurationMs(QUERY_TIMEOUT_MS.load(Ordering::Relaxed) as i64)
+}
+
+fn read_slow_filter_log() -> ConfigValue {
+    ConfigValue::DurationMs(SLOW_FILTER_LOG_MS.load(Ordering::Relaxed) as i64)
 }
 
 fn read_max_filters_per_command() -> ConfigValue {
@@ -1339,6 +1374,21 @@ pub static CONFIGS: &[ConfigDesc] = &[
         },
     },
     ConfigDesc {
+        name: "ts-slow-filter-log-ms",
+        read: read_slow_filter_log,
+        kind: ConfigType::Duration,
+        default: ConfigValue::DurationMs(SLOW_FILTER_LOG_DEFAULT_MS as i64),
+        min: Some(ConfigValue::DurationMs(SLOW_FILTER_LOG_MIN_MS)),
+        max: Some(ConfigValue::DurationMs(SLOW_FILTER_LOG_MAX_MS)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Log filtered queries at notice level when they take at least this many \
+                      milliseconds (0 = disabled)",
+        storage: ConfigStorage::Str {
+            cell: || &SLOW_FILTER_LOG_STRING,
+            apply: update_slow_filter_log,
+        },
+    },
+    ConfigDesc {
         name: "ts-max-filters-per-command",
         read: read_max_filters_per_command,
         kind: ConfigType::Integer,
@@ -1614,6 +1664,7 @@ mod tests {
         ("ts-max-query-samples", "0"),
         ("ts-query-scan-budget", "5000000"),
         ("ts-query-timeout-ms", "0"),
+        ("ts-slow-filter-log-ms", "0"),
         ("ts-max-filters-per-command", "32"),
         ("ts-max-regex-length", "1024"),
         ("ts-query-limit-mode", "warn"),

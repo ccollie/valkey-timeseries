@@ -33,7 +33,9 @@ pub use defrag::defrag_series;
 pub use guard::*;
 pub use link::SeriesLink;
 pub use multi_del::*;
-pub use query_budget::{LimitKind, QueryBudget, QueryLimits, QueryStats};
+pub use query_budget::{
+    LimitKind, QueryBudget, QueryLimitCounters, QueryLimits, QueryStats, query_limit_counters,
+};
 pub use sample_merge::*;
 pub use series_sample_iterator::SeriesSampleIterator;
 pub use time_series::*;

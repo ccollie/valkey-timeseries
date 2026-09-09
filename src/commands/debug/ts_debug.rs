@@ -11,7 +11,8 @@ use crate::fanout::{
     ClusterMapRefresh, inflight_requests, is_clustered, peer_request_count, peer_requests,
     refresh_cluster_map,
 };
-use crate::series::index::series_keys_by_selectors;
+use crate::labels::filters::SeriesSelector;
+use crate::series::index::{read_timeseries_index, series_keys_by_selectors};
 use crate::series::query_budget::QueryBudget;
 use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
@@ -150,7 +151,7 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
     // HASHTAG and LOCAL are accepted by the shared parser but meaningless here: this path
     // never fans out, so they are discarded.
     let (options, _tags, _local) = parse_query_index_command_args(args)?;
-    let budget = QueryBudget::from_config();
+    let budget = QueryBudget::from_config_for_filters(&options.matchers);
     let mut keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range, &budget)?;
     keys.sort_unstable();
 
@@ -158,6 +159,38 @@ fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResu
     for key in keys.iter() {
         reply_with_slice(ctx, key);
     }
+    Ok(())
+}
+
+/// Plans a local `TS.QUERYINDEX` argument list without resolving ids or opening series keys, and
+/// reports what planning it cost: a map with `scannedValues`, `matchedSeries`, `estimatedCost` and
+/// `elapsedUs`.
+///
+/// TS._DEBUG QUERYSTATS <TS.QUERYINDEX arguments...>
+fn query_stats(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
+    let (options, _tags, _local) = parse_query_index_command_args(args)?;
+    let estimated_cost: usize = options
+        .matchers
+        .iter()
+        .map(SeriesSelector::estimated_cost)
+        .sum();
+    let budget = QueryBudget::from_config_for_filters(&options.matchers);
+    {
+        let index = read_timeseries_index(ctx);
+        let postings = index.get_postings();
+        let _ = postings.postings_for_selectors(&options.matchers, &budget)?;
+    }
+    let stats = budget.stats();
+
+    reply_with_map(ctx, 4);
+    reply_with_str(ctx, "scannedValues");
+    reply_with_usize(ctx, stats.scanned_values as usize);
+    reply_with_str(ctx, "matchedSeries");
+    reply_with_usize(ctx, stats.matched_series as usize);
+    reply_with_str(ctx, "estimatedCost");
+    reply_with_usize(ctx, estimated_cost);
+    reply_with_str(ctx, "elapsedUs");
+    reply_with_usize(ctx, stats.elapsed.as_micros() as usize);
     Ok(())
 }
 
@@ -197,6 +230,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
         (
             "TS._DEBUG QUERYINDEX <filter> [<filter> ...]",
             "Query this node's local index only (no cluster fanout)",
+        ),
+        (
+            "TS._DEBUG QUERYSTATS <TS.QUERYINDEX arguments...>",
+            "Plan a local selector query and return its resource statistics without opening keys",
         ),
         (
             "TS._DEBUG LIST_CONFIGS [VERBOSE]",
@@ -244,6 +281,7 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "INFLIGHT" => inflight(ctx, &mut itr),
         "PEER_REQUESTS" => peer_requests_cmd(ctx, &mut itr),
         "QUERYINDEX" => local_query_index(ctx, &mut itr),
+        "QUERYSTATS" => query_stats(ctx, &mut itr),
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),
         "LIST_CONFIGS" => list_configs_cmd(ctx, &mut itr),

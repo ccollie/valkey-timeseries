@@ -25,8 +25,9 @@ count twice).
 | `ts_index_reconciliation` | The check of a preloaded index against the keys that loaded | Node, all databases |
 | `ts_fanout` | Cluster fan-out: operations, peer requests, bytes on the cluster bus | Node |
 | `ts_chunk` | Stored chunks that could not be read back | Node, all databases |
+| [`ts_query_limits`](#ts_query_limits) | Filtered queries that exceeded a query limit | Node, all databases |
 
-All sections but `ts_index` mirror a [`TS._DEBUG METRICS`](../commands/ts._debug.md#metrics)
+All sections but `ts_index` and `ts_query_limits` mirror a [`TS._DEBUG METRICS`](../commands/ts._debug.md#metrics)
 section of the same name: the same counters and gauges, each prefixed `ts_`, with their units and
 descriptions documented there. They leave out the duration histograms, which `INFO` has no
 shape for, and they ignore `METRICS RESET`: counters only ever increase from module start. The
@@ -114,6 +115,21 @@ Compaction rule failures, open-bucket rebuilds and skipped policy destinations: 
 [`compaction`](../commands/ts._debug.md#compaction) section of `TS._DEBUG METRICS`, with fields
 `ts_compaction_failures_total`, `ts_compaction_state_rebuilds_total` and
 `ts_compaction_policy_skipped_total`.
+
+## ts_query_limits
+
+How often a filtered query exceeded one of the query limits, since module load. A query counts once,
+under the first limit it exceeded.
+
+| Field | Kind | Description |
+|-------|------|-------------|
+| `ts_matched_series_rejections_total` | counter | Queries rejected by `ts-max-matched-series` |
+| `ts_query_samples_rejections_total` | counter | Queries rejected by `ts-max-query-samples` |
+| `ts_scan_budget_rejections_total` | counter | Queries rejected by `ts-query-scan-budget` |
+| `ts_timeout_rejections_total` | counter | Queries rejected by `ts-query-timeout-ms` |
+| `ts_filters_per_command_rejections_total` | counter | Commands rejected by `ts-max-filters-per-command` |
+| `ts_regex_length_rejections_total` | counter | Regex matchers rejected by `ts-max-regex-length` |
+| `ts_warn_only_breaches_total` | counter | Queries over a limit that ran anyway because `ts-query-limit-mode` is `warn` |
 
 ## Crash reports
 

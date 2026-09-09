@@ -40,11 +40,12 @@
 //! and ignore the result; the driver calls [`QueryBudget::check_breach`] once after collecting
 //! and turns the recorded first breach into the command's error.
 
-use crate::common::logging::log_warning;
+use crate::common::logging::{log_notice, log_warning};
 use crate::config::{
     QueryLimitMode, are_query_limits_enforced, max_matched_series, max_query_samples,
-    query_scan_budget, query_timeout,
+    query_scan_budget, query_timeout, slow_filter_log_threshold,
 };
+use crate::labels::filters::SeriesSelector;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use valkey_module::ValkeyError;
@@ -71,6 +72,48 @@ pub enum LimitKind {
 }
 
 const NO_BREACH: u8 = 0;
+
+static MATCHED_SERIES_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static QUERY_SAMPLES_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static SCAN_BUDGET_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static FILTERS_PER_COMMAND_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static REGEX_LENGTH_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+static WARN_ONLY_BREACHES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of process-wide query-limit events, exposed in `INFO ts_query_limits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueryLimitCounters {
+    pub matched_series_rejections: u64,
+    pub query_samples_rejections: u64,
+    pub scan_budget_rejections: u64,
+    pub timeout_rejections: u64,
+    pub filters_per_command_rejections: u64,
+    pub regex_length_rejections: u64,
+    pub warn_only_breaches: u64,
+}
+
+pub fn query_limit_counters() -> QueryLimitCounters {
+    QueryLimitCounters {
+        matched_series_rejections: MATCHED_SERIES_REJECTIONS.load(Ordering::Relaxed),
+        query_samples_rejections: QUERY_SAMPLES_REJECTIONS.load(Ordering::Relaxed),
+        scan_budget_rejections: SCAN_BUDGET_REJECTIONS.load(Ordering::Relaxed),
+        timeout_rejections: TIMEOUT_REJECTIONS.load(Ordering::Relaxed),
+        filters_per_command_rejections: FILTERS_PER_COMMAND_REJECTIONS.load(Ordering::Relaxed),
+        regex_length_rejections: REGEX_LENGTH_REJECTIONS.load(Ordering::Relaxed),
+        warn_only_breaches: WARN_ONLY_BREACHES.load(Ordering::Relaxed),
+    }
+}
+
+/// Record an unconditional parser rejection.
+pub fn record_filters_per_command_rejection() {
+    FILTERS_PER_COMMAND_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record an unconditional raw-regex-length rejection.
+pub fn record_regex_length_rejection() {
+    REGEX_LENGTH_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+}
 
 impl LimitKind {
     /// The configuration parameter that sets this limit. Named in the error so an operator
@@ -115,6 +158,15 @@ impl LimitKind {
     /// Bit for this kind in the warn-once mask.
     fn warn_bit(self) -> u8 {
         1 << (self as u8)
+    }
+
+    fn rejection_counter(self) -> &'static AtomicU64 {
+        match self {
+            LimitKind::MatchedSeries => &MATCHED_SERIES_REJECTIONS,
+            LimitKind::QuerySamples => &QUERY_SAMPLES_REJECTIONS,
+            LimitKind::ScanBudget => &SCAN_BUDGET_REJECTIONS,
+            LimitKind::Timeout => &TIMEOUT_REJECTIONS,
+        }
     }
 }
 
@@ -205,12 +257,21 @@ pub struct QueryBudget {
     /// Bitmask of kinds already logged, so a breach inside a hot loop logs once rather than
     /// once per iteration.
     warned: AtomicU8,
+    filter_summary: Option<String>,
 }
 
 impl QueryBudget {
     /// The budget for a command starting now, from the live configuration.
     pub fn from_config() -> Self {
         Self::with_limits(QueryLimits::from_config(), are_query_limits_enforced())
+    }
+
+    /// The budget for a selector-bearing command, retaining compact query context for the
+    /// optional slow-filter notice.
+    pub fn from_config_for_filters(filters: &[SeriesSelector]) -> Self {
+        let mut budget = Self::from_config();
+        budget.filter_summary = filter_summary(filters);
+        budget
     }
 
     /// A budget that never trips. For callers that are not serving a client command, and for
@@ -235,7 +296,18 @@ impl QueryBudget {
             breach_limit: AtomicU64::new(0),
             breach_observed: AtomicU64::new(0),
             warned: AtomicU8::new(0),
+            filter_summary: None,
         }
+    }
+
+    pub fn with_limits_for_filters(
+        limits: QueryLimits,
+        enforcing: bool,
+        filters: &[SeriesSelector],
+    ) -> Self {
+        let mut budget = Self::with_limits(limits, enforcing);
+        budget.filter_summary = filter_summary(filters);
+        budget
     }
 
     pub fn limits(&self) -> QueryLimits {
@@ -345,6 +417,13 @@ impl QueryBudget {
         self.breach_kind.load(Ordering::Relaxed) != NO_BREACH
     }
 
+    /// Whether a worker should abandon remaining work. Warn-mode breaches are recorded but
+    /// must not change the command's result.
+    #[inline]
+    pub fn should_abort(&self) -> bool {
+        self.enforcing && self.is_exhausted()
+    }
+
     /// Time left before the deadline, or `None` when no deadline is set. Zero once passed.
     ///
     /// The cluster coordinator ships this to shards so that they stop on their own rather
@@ -391,6 +470,11 @@ impl QueryBudget {
         {
             self.breach_limit.store(limit, Ordering::Relaxed);
             self.breach_observed.store(observed, Ordering::Relaxed);
+            if self.enforcing {
+                kind.rejection_counter().fetch_add(1, Ordering::Relaxed);
+            } else {
+                WARN_ONLY_BREACHES.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         if !self.enforcing {
@@ -426,10 +510,46 @@ impl QueryBudget {
     }
 }
 
+impl Drop for QueryBudget {
+    fn drop(&mut self) {
+        let Some(threshold) = slow_filter_log_threshold() else {
+            return;
+        };
+        let stats = self.stats();
+        if stats.elapsed < threshold {
+            return;
+        }
+        log_notice(format!(
+            "TSDB: slow filtered query filters={} matched={} scanned={} materialized={} elapsed_ms={} breach={}",
+            self.filter_summary.as_deref().unwrap_or("<none>"),
+            stats.matched_series,
+            stats.scanned_values,
+            stats.samples,
+            stats.elapsed.as_millis(),
+            stats.breach.map_or("none", LimitKind::config_name),
+        ));
+    }
+}
+
 impl Default for QueryBudget {
     fn default() -> Self {
         Self::unlimited()
     }
+}
+
+/// The filters as the slow-filter notice prints them. `None`, without rendering anything, while
+/// that log is disabled.
+fn filter_summary(filters: &[SeriesSelector]) -> Option<String> {
+    if filters.is_empty() || slow_filter_log_threshold().is_none() {
+        return None;
+    }
+    Some(
+        filters
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// `limit 100000, matched 412873` — the parenthesized half of every breach message, shared so
