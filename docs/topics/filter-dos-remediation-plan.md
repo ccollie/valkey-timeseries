@@ -1,8 +1,8 @@
 # Filter DoS Remediation Plan
 
-**Status:** PRs 1–7 implemented (items 2.1–2.7); 2.8 and 2.9 outstanding
-**Date:** 2026-09-02 · **updated 2026-09-08**
-**Resolves:** the open findings in [`filter-dos-audit.md`](filter-dos-audit.md) (F2, F3, F5–F9) and the
+**Status:** PRs 1–8 implemented (items 2.1–2.7 and 2.8a); 2.8b covered by the deferred read path; 2.9 outstanding
+**Date:** 2026-09-02 · **updated 2026-09-09**
+**Resolves:** the open findings in `filter-dos-audit.md` (since removed from the repo) (F2, F3, F5–F9) and the
 `proposal.md` row "No cap on matched series, materialized samples, query range, or matchers; `RM_Yield`
 is never called; no query timeout or cancellation."
 
@@ -256,6 +256,10 @@ it.
   `ts-slow-filter-log-ms` (default `0` = off), log the filter text, matched, scanned, and elapsed at
   `notice` level. This is the data source for choosing the enforce-mode defaults.
 
+**As implemented:** the counters are in `INFO ts_query_limits` and end in `_total`
+([reference](info.md#ts_query_limits)). The command is `TS._DEBUG QUERYSTATS`, and its fields are
+`scannedValues`, `matchedSeries`, `estimatedCost` and `elapsedUs`.
+
 ### 2.7 Cluster composition (closes F8)
 
 - Add `optional QueryBudgetShare budget = 11` to `MultiRangeRequest` and the equivalent field to
@@ -324,6 +328,46 @@ stall into a slow single query. Constraints:
   keys. Verify against the existing `block_on_keys.rs` / stale-id machinery before enabling by
   default; if unsafe, keep the flag default at `0` and document.
 
+**As implemented, and what the verification actually found.** The config is
+`ts-query-yield-interval-ms` (default `0`); `ClientYielder` in `src/common/context.rs` paces calls
+to the existing `yield_gil` wrapper, and only on the main thread. The three constraints resolved like this:
+
+*The `SeriesGuard` question is the important one, and it resolves in favor of yielding.* A
+`SeriesGuard` is a raw `*const TimeSeries` into the keyspace with a purely compile-time lifetime
+(`series/guard.rs`), and materialization holds one per matched series — so anything freeing a
+`TimeSeries` mid-yield would leave them dangling. `COMMAND INFO` on Valkey 9.0.4 shows just twelve
+commands flagged `allow-busy` (`auth`, `discard`, `hello`, `multi`, `quit`, `replconf`, `reset`,
+`shutdown`, `unwatch`, `watch`, `function|kill`, `script|kill`); `del`, `unlink`,
+`flushall`, `set` and `config|set` are all excluded, and no `TS.*` command is registered
+`allow-busy`. Measured directly: with `busy-reply-threshold 1`, a `DEL` issued during a yielding
+`TS.MRANGE` returned `BUSY TSDB: a time series query is in progress` — the module's own busy
+reply — while with yielding off the same `DEL` executed normally.
+
+*The module's own background work cannot fire either.* `background_tasks.rs` drives trim,
+stale-id removal and index optimization from a `#[cron_event_handler]`, and the sole
+`RM_CreateTimer` callback is the fanout request timeout. Both are *time* events; `RM_Yield`
+drives only file events. This matters more than the command question — `process_series_trim`
+frees chunks and `remove_stale_series_ids_incremental` takes the postings write lock.
+
+*The scan loop still does not yield*, as the plan requires: it runs under the postings read lock,
+and that call site checks the deadline only.
+
+The yield sits between batches of `YIELD_BATCH_SERIES` (256) series in `handle_non_grouped`,
+reached through a `BatchBoundary` trait so the batching is unit-testable without the FFI call.
+`handle_grouping` is *not* batched — its parallel unit is the group, and the expensive
+pre-reduction per-series read is not separable without restructuring the reducer.
+
+The default stays `0`. The safety argument is now measured rather than assumed, but it still
+rests on host behavior this module cannot enforce and on a version-specific `allow-busy` set, so
+turning it on remains an operator decision.
+
+Tests: Rust unit tests pin that the batched path returns exactly what the single fan-out returns
+and that a doomed query stops instead of yielding again; pytest (`TestQueryYield`) pins
+result equivalence end-to-end, config bounds, and composition with the sample budget. The `-BUSY`
+race is *not* automated — the query would need to run for hundreds of milliseconds to make it
+reliable, and the dataset that requires is far too large for the suite (measured: 2000 series x
+200 samples answers in ~4 ms). It is the manual measurement recorded above.
+
 **2.8b Blocking-client execution for filtered reads.** Follow the `ts_read.rs` / `ts_outliers.rs`
 pattern: resolve keys on the main thread (cheap, index only, ACL check), block the client, do
 materialization on the thread pool via `ThreadSafeReplyContext`, unblock with the reply. This is the
@@ -331,6 +375,21 @@ proper fix and removes the need for 2.8a on the read path, but `Context` is not 
 `SeriesGuard` is tied to it, so it requires copying sample data out under the main thread or
 adopting the same snapshot approach `fanout_client_command.rs` uses. Scope it as its own follow-on
 after 2.1–2.7 are in and measured; `TS.MDEL` stays on the main thread (it mutates keyspace).
+
+> **As implemented: by the deferred read path, not by this plan.** A non-clustered
+> `TS.MRANGE`/`TS.MREVRANGE` copies the compressed chunks it needs under the command
+> (`RangeSnapshot`), blocks the client, and decodes, aggregates and replies on its own executor
+> lane without the GIL. It does so when the request carries enough work to pay for the round trip or
+> other clients are competing for the main thread, so there is no option to set. The query's
+> `QueryBudget` follows it onto the lane, so the sample budget and the deadline apply there too,
+> and a breach is reported to the blocked client.
+>
+> An earlier version of this work added its own offload behind `ts-query-offload-min-series`, with
+> a whole-series `TimeSeries::snapshot()`. Both were dropped in favor of the path above.
+>
+> **What still runs on the main thread**, where 2.8a is the only relief: a query inside `MULTI` or
+> a script, one a snapshot cannot answer (`is_snapshot_answerable`), and one that finds the lane
+> full. `TS.MDEL` stays there regardless, because it mutates the keyspace.
 
 ### 2.9 Cost-based pre-flight rejection (audit §5.4, optional)
 
@@ -353,8 +412,8 @@ This is a heuristic gate in front of 2.4's exact budget. Ship it last, `warn`-on
 | 5 | 2.5 sample budget in mrange | 1 | none in warn mode | **done** |
 | 6 | 2.6 observability | 3, 4, 5 | none | **done** |
 | 7 | 2.7 cluster propagation | 3, 4, 5 | none | **done** |
-| 8 | 2.8a yield | 5 | none (flag default off until verified safe) | outstanding |
-| 9 | 2.8b blocking reads | 8 | latency profile only | outstanding |
+| 8 | 2.8a yield | 5 | none (flag default off; safety now measured) | **done** |
+| 9 | 2.8b blocking reads | 8 | latency profile only | **done** by the deferred read path |
 | 10 | 2.9 cost pre-flight | 4, 6 | none in warn mode | outstanding |
 
 PRs 1–5 are the minimum to mark the `proposal.md` row closed for caps and timeout. PR 8 closes the
@@ -374,7 +433,7 @@ live-reproduction numbers that are meant to set the enforce-mode defaults. Every
 2. Run the compat fuzzer and the full pytest suite in both modes. The fuzzer needs the subject in
    `ts-compatibility-mode strict` (see memory); add a run with `ts-query-limit-mode enforce` and
    the defaults from 2.1 to confirm no fuzz-generated query trips a limit spuriously.
-3. Gather one release of `INFO query_limits` counters and slow-filter logs from real deployments.
+3. Gather one release of `INFO ts_query_limits` counters and slow-filter logs from real deployments.
 4. Flip `ts-query-limit-mode` default to `enforce` and set `ts-max-matched-series` to `100000` and
    `ts-max-query-samples` based on observed p99 × safety factor. Note in the changelog that
    `COUNT` is per-series and the sample budget is the total.
