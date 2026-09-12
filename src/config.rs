@@ -479,6 +479,14 @@ pub fn outliers_max_samples() -> usize {
     OUTLIERS_MAX_SAMPLES.load(Ordering::Relaxed) as usize
 }
 
+/// Largest `HORIZON` accepted by `TS.FORECAST`, `TS.AUTOFORECAST` and `TS.BACKTEST`
+/// (`ts-forecast-max-horizon`). Enforced at argument parsing, before any model runs.
+pub static FORECAST_MAX_HORIZON: AtomicI64 = AtomicI64::new(FORECAST_MAX_HORIZON_DEFAULT);
+
+pub fn forecast_max_horizon() -> usize {
+    FORECAST_MAX_HORIZON.load(Ordering::Relaxed).max(1) as usize
+}
+
 fn parse_duration_in_range(name: &str, value: &str, min: i64, max: i64) -> ValkeyResult<i64> {
     let duration = parse_duration_value(value).map_err(|_e| {
         ValkeyError::String(format!(
@@ -793,6 +801,10 @@ fn read_outliers_max_samples() -> ConfigValue {
     ConfigValue::Integer(OUTLIERS_MAX_SAMPLES.load(Ordering::Relaxed))
 }
 
+fn read_forecast_max_horizon() -> ConfigValue {
+    ConfigValue::Integer(FORECAST_MAX_HORIZON.load(Ordering::Relaxed))
+}
+
 fn read_index_persist() -> ConfigValue {
     ConfigValue::Boolean(is_index_persist_enabled())
 }
@@ -1046,6 +1058,20 @@ pub static CONFIGS: &[ConfigDesc] = &[
         description: "Most samples one TS.OUTLIERS request may analyze, after its range options",
         storage: ConfigStorage::I64 {
             cell: || &OUTLIERS_MAX_SAMPLES,
+            validate: None,
+        },
+    },
+    ConfigDesc {
+        name: "ts-forecast-max-horizon",
+        read: read_forecast_max_horizon,
+        kind: ConfigType::Integer,
+        default: ConfigValue::Integer(FORECAST_MAX_HORIZON_DEFAULT),
+        min: Some(ConfigValue::Integer(FORECAST_MAX_HORIZON_MIN)),
+        max: Some(ConfigValue::Integer(FORECAST_MAX_HORIZON_MAX)),
+        flags: ConfigurationFlags::DEFAULT,
+        description: "Largest HORIZON accepted by TS.FORECAST, TS.AUTOFORECAST and TS.BACKTEST",
+        storage: ConfigStorage::I64 {
+            cell: || &FORECAST_MAX_HORIZON,
             validate: None,
         },
     },

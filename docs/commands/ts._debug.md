@@ -814,6 +814,7 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | `ts-fanout-command-timeout`    | duration | —               | Timeout (ms) for fanout (cluster scatter/gather) commands                               |
 | `ts-cluster-map-expiration-ms` | duration | —               | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
 | `ts-outliers-max-samples`      | integer  | 1000000         | Most samples one `TS.OUTLIERS` request may analyze (minimum 1000) |
+| `ts-forecast-max-horizon`      | integer  | 10000           | Largest `HORIZON` accepted by `TS.FORECAST`, `TS.AUTOFORECAST` and `TS.BACKTEST` (1–1000000) |
 
 ### Examples
 
