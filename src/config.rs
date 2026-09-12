@@ -446,8 +446,8 @@ static FANOUT_COMMAND_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-fanout-command-timeout"));
 static CLUSTER_MAP_EXPIRATION_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
     LazyLock::new(|| default_string_cell("ts-cluster-map-expiration-ms"));
-static FORECAST_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
-    LazyLock::new(|| default_string_cell("ts-forecast-timeout"));
+static ANALYSIS_TIMEOUT_STRING: LazyLock<ValkeyGILGuard<ValkeyString>> =
+    LazyLock::new(|| default_string_cell("ts-analysis-timeout"));
 
 /// Gate for the `TS._DEBUG` command surface (`debug-mode`, default off).
 ///
@@ -489,12 +489,13 @@ pub fn forecast_max_horizon() -> usize {
     FORECAST_MAX_HORIZON.load(Ordering::Relaxed).max(1) as usize
 }
 
-/// Default deadline for `TS.FORECAST`, `TS.AUTOFORECAST` and `TS.BACKTEST`
-/// (`ts-forecast-timeout`, milliseconds, 0 = none). Each command's `TIMEOUT` overrides it.
-pub static FORECAST_TIMEOUT_MS: AtomicU64 = AtomicU64::new(FORECAST_TIMEOUT_DEFAULT_MS);
+/// Default deadline for the analysis commands (forecasting, trend, decomposition, period
+/// detection, stationarity, autocorrelation): `ts-analysis-timeout`, milliseconds, 0 = none.
+/// Each command's `TIMEOUT` overrides it.
+pub static ANALYSIS_TIMEOUT_MS: AtomicU64 = AtomicU64::new(ANALYSIS_TIMEOUT_DEFAULT_MS);
 
-pub fn forecast_timeout_ms() -> u64 {
-    FORECAST_TIMEOUT_MS.load(Ordering::Relaxed)
+pub fn analysis_timeout_ms() -> u64 {
+    ANALYSIS_TIMEOUT_MS.load(Ordering::Relaxed)
 }
 
 fn parse_duration_in_range(name: &str, value: &str, min: i64, max: i64) -> ValkeyResult<i64> {
@@ -628,14 +629,14 @@ fn update_cluster_map_expiration(val: &str) -> ValkeyResult<()> {
     Ok(())
 }
 
-fn update_forecast_timeout(val: &str) -> ValkeyResult<()> {
+fn update_analysis_timeout(val: &str) -> ValkeyResult<()> {
     let duration = parse_duration_in_range(
-        "ts-forecast-timeout",
+        "ts-analysis-timeout",
         val,
-        FORECAST_TIMEOUT_MIN_MS,
-        FORECAST_TIMEOUT_MAX_MS,
+        ANALYSIS_TIMEOUT_MIN_MS,
+        ANALYSIS_TIMEOUT_MAX_MS,
     )?;
-    FORECAST_TIMEOUT_MS.store(duration as u64, Ordering::SeqCst);
+    ANALYSIS_TIMEOUT_MS.store(duration as u64, Ordering::SeqCst);
     Ok(())
 }
 
@@ -826,8 +827,8 @@ fn read_forecast_max_horizon() -> ConfigValue {
     ConfigValue::Integer(FORECAST_MAX_HORIZON.load(Ordering::Relaxed))
 }
 
-fn read_forecast_timeout() -> ConfigValue {
-    ConfigValue::DurationMs(forecast_timeout_ms() as i64)
+fn read_analysis_timeout() -> ConfigValue {
+    ConfigValue::DurationMs(analysis_timeout_ms() as i64)
 }
 
 fn read_index_persist() -> ConfigValue {
@@ -1101,17 +1102,17 @@ pub static CONFIGS: &[ConfigDesc] = &[
         },
     },
     ConfigDesc {
-        name: "ts-forecast-timeout",
-        read: read_forecast_timeout,
+        name: "ts-analysis-timeout",
+        read: read_analysis_timeout,
         kind: ConfigType::Duration,
-        default: ConfigValue::DurationMs(FORECAST_TIMEOUT_DEFAULT_MS as i64),
-        min: Some(ConfigValue::DurationMs(FORECAST_TIMEOUT_MIN_MS)),
-        max: Some(ConfigValue::DurationMs(FORECAST_TIMEOUT_MAX_MS)),
+        default: ConfigValue::DurationMs(ANALYSIS_TIMEOUT_DEFAULT_MS as i64),
+        min: Some(ConfigValue::DurationMs(ANALYSIS_TIMEOUT_MIN_MS)),
+        max: Some(ConfigValue::DurationMs(ANALYSIS_TIMEOUT_MAX_MS)),
         flags: ConfigurationFlags::DEFAULT,
         description: "Default deadline in milliseconds for TS.FORECAST, TS.AUTOFORECAST and                       TS.BACKTEST (0 = none); a command's TIMEOUT argument overrides it",
         storage: ConfigStorage::Str {
-            cell: || &FORECAST_TIMEOUT_STRING,
-            apply: update_forecast_timeout,
+            cell: || &ANALYSIS_TIMEOUT_STRING,
+            apply: update_analysis_timeout,
         },
     },
     ConfigDesc {

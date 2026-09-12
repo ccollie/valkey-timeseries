@@ -815,7 +815,7 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | `ts-cluster-map-expiration-ms` | duration | —               | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
 | `ts-outliers-max-samples`      | integer  | 1000000         | Most samples one `TS.OUTLIERS` request may analyze (minimum 1000) |
 | `ts-forecast-max-horizon`      | integer  | 10000           | Largest `HORIZON` accepted by `TS.FORECAST`, `TS.AUTOFORECAST` and `TS.BACKTEST` (1–1000000) |
-| `ts-forecast-timeout`          | duration | 60000           | Default deadline (ms) for `TS.FORECAST`, `TS.AUTOFORECAST` and `TS.BACKTEST`; `0` = none; a command's `TIMEOUT` overrides it |
+| `ts-analysis-timeout`          | duration | 60000           | Default deadline (ms) for `TS.FORECAST`, `TS.AUTOFORECAST` and `TS.BACKTEST`; `0` = none; a command's `TIMEOUT` overrides it |
 
 ### Examples
 
