@@ -262,6 +262,7 @@ class TestTimeSeriesDebug(ValkeyTimeSeriesTestCaseDebugMode):
             'ts-ignore-max-val-diff',
             'ts-num-threads',
             'ts-promql-max-concurrent-queries',
+            'ts-promql-max-queued-queries',
             'ts-fanout-command-timeout',
             'ts-fanout-probe-interval',
             'ts-fanout-probe-timeout',
