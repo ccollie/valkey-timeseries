@@ -164,6 +164,11 @@ where
     // local/remote requests.
     validate_cluster_exec(ctx)?;
 
+    // Validate up front (cluster mode enabled, not in MULTI/Lua) so we fail early
+    // with a clear error before setting up any fanout machinery or dispatching
+    // local/remote requests.
+    validate_cluster_exec(ctx)?;
+
     let op = command;
     let deadline = started + timeout;
     metrics::FANOUT_OPERATIONS.incr();
