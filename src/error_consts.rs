@@ -222,5 +222,3 @@ pub const MISSING_HASHTAG: &str = "TSDB: missing HASHTAG argument";
 pub const LOCAL_WITH_HASHTAG: &str = "TSDB: LOCAL and HASHTAG are mutually exclusive";
 pub const HASHTAG_REPEATED: &str = "TSDB: HASHTAG specified more than once";
 pub const LOCAL_REPEATED: &str = "TSDB: LOCAL specified more than once";
-
-pub const WRONG_SLOT: &str = "TSDB: key does not belong to a slot owned by the current node";
