@@ -4,7 +4,9 @@ use crate::analysis::outliers::{
     MethodInfo, RCF_DEFAULT_NUM_TREES, RCF_DEFAULT_SAMPLE_SIZE, RCF_MIN_SAMPLE_SIZE, RCFOptions,
     RCFThreshold, SmoothedZScoreOptions, detect_anomalies,
 };
-use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, MIN_SEASONALITY_PERIOD, Seasonality};
+use crate::analysis::seasonality::{
+    MAX_SEASONALITY_PERIODS, MIN_SEASONAL_PERIOD, MIN_SEASONALITY_PERIOD, Seasonality,
+};
 use crate::commands::analysis_runner::{reserve_analysis_slot, run_reserved_on_analysis_lane};
 use crate::commands::outliers_cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use crate::commands::{
@@ -338,6 +340,11 @@ fn parse_seasonality(args: &mut CommandArgIterator) -> ValkeyResult<Seasonality>
     if periods.iter().any(|&p| p < MIN_SEASONALITY_PERIOD) {
         return Err(ValkeyError::Str(
             "TSDB: SEASONALITY periods must be integers >= 2",
+        ));
+    }
+    if periods.iter().any(|&p| p < MIN_SEASONAL_PERIOD) {
+        return Err(ValkeyError::Str(
+            "TSDB: SEASONALITY periods must be at least 2",
         ));
     }
     // periods should be unique and sorted

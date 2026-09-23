@@ -19,6 +19,10 @@ pub const MAX_SEASONALITY_PERIODS: usize = 4;
 /// Smallest meaningful seasonal period: a period of 0 or 1 has no cycle to remove.
 pub const MIN_SEASONALITY_PERIOD: usize = 2;
 
+/// Smallest seasonal period STL/MSTL can decompose: a season needs at least two positions.
+/// Period 0 panics inside the decomposition (a division by zero).
+pub const MIN_SEASONAL_PERIOD: usize = 2;
+
 /// Seasonal adjustment using (M)Stl decomposition
 pub fn seasonally_adjust(
     ts: &[f64],
@@ -361,5 +365,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn seasonally_adjust_rejects_degenerate_periods() {
+        let data: Vec<f64> = (0..100).map(|i| (i % 7) as f64).collect();
+        // Period 0 would divide by zero inside STL.
+        for period in [0, 1] {
+            let err = seasonally_adjust(&data, &Seasonality::Periods(vec![period])).unwrap_err();
+            assert!(
+                matches!(err, TimeSeriesAnalysisError::InvalidInput(_)),
+                "{err:?}"
+            );
+        }
+        // 2 * usize::MAX wraps to a small number; it must still count as insufficient data.
+        let err = seasonally_adjust(&data, &Seasonality::Periods(vec![usize::MAX])).unwrap_err();
+        assert_insufficient_data(&err, usize::MAX, 100);
     }
 }
