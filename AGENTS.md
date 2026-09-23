@@ -130,6 +130,12 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 - Commands that touch many keys resolve the caller once with `common::acl::KeyAccess` and check each key
   through it (`TS.MADD`, `TS.MDEL`, the querier); never cache one across commands. `TS.MADD` replicates
   verbatim when every item was accepted and no `*` timestamp was rewritten.
+- Analysis commands run through `run_analysis`/`run_analysis_in_background`
+  (`src/commands/analysis_runner.rs`), never a hand-rolled `block_client` + `spawn`: the runner
+  falls back to inline where blocking is denied (MULTI, Lua, `RM_Call` — blocking there errors or
+  asserts), catches panics, and applies `TIMEOUT`. Fan out with `map_on_current_pool`
+  (`src/common/threads`), not orx `.par()` (spawns OS threads per call) or the global pool from
+  the main thread.
 
 ## Testing
 
