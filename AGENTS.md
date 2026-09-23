@@ -130,6 +130,12 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 - Commands that touch many keys resolve the caller once with `common::acl::KeyAccess` and check each key
   through it (`TS.MADD`, `TS.MDEL`, the querier); never cache one across commands. `TS.MADD` replicates
   verbatim when every item was accepted and no `*` timestamp was rewritten.
+- **Key specs do not drive cluster routing.** Valkey's `getNodeByQuery` uses the legacy
+  first/last-key range, or the module callback if the command is flagged `GetkeysApi`; key specs
+  only feed `COMMAND GETKEYS` and ACLs. A command with a key outside that range (e.g. a `STORE`
+  destination) needs `GetkeysApi` plus an `is_keys_position_request` branch
+  (`report_store_key_positions`), or a node silently accepts a cross-slot write. `GETKEYS`
+  passing proves nothing here — test it on a cluster.
 - Analysis commands run through `run_analysis`/`run_analysis_in_background`
   (`src/commands/analysis_runner.rs`), never a hand-rolled `block_client` + `spawn`: the runner
   falls back to inline where blocking is denied (MULTI, Lua, `RM_Call` — blocking there errors or

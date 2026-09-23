@@ -48,7 +48,8 @@ TS._DEBUG <subcommand> [arguments]</subcommand>
 | `PEER_REQUESTS`   | Count, or list with `VERBOSE`, the fan-out requests this node is serving for peers (cluster mode only) |
 | `QUERYINDEX`      | Query this node's local index only, without cluster fan-out |
 | `LIST_CONFIGS`    | List module configuration parameters and current values |
-| `PANIC_NEXT_ANALYSIS_JOB` | Make the next background analysis job (`TS.OUTLIERS` on a large range) panic, to test that its client still gets an error reply |
+| `ANALYSIS_JOBS`   | Number of analysis jobs queued or running on the analysis lane, including ones whose client already timed out |
+| `PANIC_NEXT_ANALYSIS_JOB` | Make the next background analysis job panic, to test that its client still gets an error reply |
 
 ### Reply protocol
 
