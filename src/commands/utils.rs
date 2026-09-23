@@ -253,7 +253,7 @@ pub fn reply_with_accuracy_metrics(ctx: &Context, metrics: &AccuracyMetrics) {
     reply_with_double(ctx, metrics.r_squared);
 }
 
-pub(super) fn reply_with_double_array(ctx: &ThreadSafeReplyContext, values: &[f64]) {
+pub(super) fn reply_with_double_array(ctx: &ReplyContext, values: &[f64]) {
     reply_with_array(ctx, values.len());
     for value in values {
         reply_with_double(ctx, *value);
