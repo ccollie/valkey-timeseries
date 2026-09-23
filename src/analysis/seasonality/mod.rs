@@ -19,6 +19,20 @@ pub const MAX_SEASONALITY_PERIODS: usize = 4;
 /// Smallest meaningful seasonal period: a period of 0 or 1 has no cycle to remove.
 pub const MIN_SEASONALITY_PERIOD: usize = 2;
 
+impl Seasonality {
+    /// The periods to decompose `values` with: the given ones, or those detected in `values`
+    /// for `Auto`. Not validated; see [`MIN_SEASONAL_PERIOD`].
+    pub fn resolve(&self, values: &[f64]) -> Vec<usize> {
+        match self {
+            Seasonality::Periods(periods) => periods.clone(),
+            Seasonality::Auto => detect_periods(values, &PeriodDetectionConfig::default())
+                .iter()
+                .map(|p| p.period)
+                .collect(),
+        }
+    }
+}
+
 /// Smallest seasonal period STL/MSTL can decompose: a season needs at least two positions.
 /// Period 0 panics inside the decomposition (a division by zero).
 pub const MIN_SEASONAL_PERIOD: usize = 2;
