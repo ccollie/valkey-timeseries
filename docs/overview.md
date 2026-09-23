@@ -198,6 +198,11 @@ requests stay bounded.
   finding each step's median and median absolute deviation in logarithmic time. See
   [TS.OUTLIERS](commands/ts.outliers.md).
 
+### Gap Filling
+
+* `TS.FILLGAPS`: Find missing samples on a frequency grid. Each call examines at most 100,000
+  grid timestamps; use a shorter range or larger frequency for wider gaps.
+
 ## Indexes
 
 Valkey TimeSeries uses a label-based indexing system separate from the key space.
