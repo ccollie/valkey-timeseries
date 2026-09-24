@@ -254,6 +254,7 @@ fn reply_with_label_pairs_map(ctx: *mut raw::RedisModuleCtx, labels: &[(&str, &s
     }
 }
 
+#[allow(dead_code)]
 impl ClientReplyContext {
     pub fn reply_with_label(&self, label: &str, value: &str) {
         let value = if value.is_empty() { None } else { Some(value) };
