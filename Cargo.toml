@@ -52,6 +52,8 @@ serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 rand_distr = { version = "0.6", optional = true }
 smallvec = "1.16"
 speedate = "0.18"
+speedate = "0.17"
+strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 valkey-module = "0.2.0"
 valkey-module-macros = "0.2.0"
@@ -78,7 +80,6 @@ sha2 = { version = "0.10", optional = true }
 # `test-utils` module (src/tests) without it leaking into the shipped module.
 valkey-timeseries = { path = ".", features = ["test-utils"] }
 criterion = { version = "0.8", features = ["html_reports"] }
-strum = { version = "0.28", features = ["derive"] }
 strum_macros = "0.28"
 approx = "0.5"
 test-case = "3.3"
