@@ -174,6 +174,11 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
         return Status::Err;
     }
 
+    if let Err(e) = crate::promql::register_parser_functions() {
+        ctx.log_warning(&format!("Failed to register PromQL functions: {e}"));
+        return Status::Err;
+    }
+
     if let Err(e) = register_server_event_handlers(ctx) {
         let msg = format!("Failed to register server event handlers: {e}");
         ctx.log_warning(&msg);
@@ -187,7 +192,7 @@ fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
             ctx.log_warning(&msg);
             return Status::Err;
         };
-        if let Err(e) = register_promql() {
+        if let Err(e) = register_promql_fanout() {
             let msg = format!("Failed to register promql: {e}");
             ctx.log_warning(&msg);
             return Status::Err;
