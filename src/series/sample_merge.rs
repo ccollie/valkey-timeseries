@@ -117,6 +117,30 @@ fn split_after_merge(series: &mut TimeSeries) {
 /// paired A/B of TS.MADD at 16, 128 and 1,024 samples per command.
 const MADD_SAMPLE_WORK: usize = 16;
 
+/// Writes `samples` over whatever is stored at their timestamps, inserting any that are not
+/// stored yet. See [`TimeSeries::overwrite_samples`].
+///
+/// ### Returns
+///
+/// One `SampleAddResult` per sample, in input order. `samples` **must** be sorted by timestamp.
+pub(super) fn overwrite_samples(
+    series: &mut TimeSeries,
+    samples: &[Sample],
+) -> TsdbResult<Vec<SampleAddResult>> {
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let results = merge_samples_into_series_with(
+        series,
+        samples,
+        Some(DuplicatePolicy::KeepLast),
+        IgnoreFilter::Bypass,
+    );
+    series.split_chunks_if_needed()?;
+    Ok(results)
+}
+
 /// Merges samples across multiple series, supporting parallel processing when applicable.
 ///
 /// The merge phase may run on worker threads, but compaction propagation runs afterwards,
