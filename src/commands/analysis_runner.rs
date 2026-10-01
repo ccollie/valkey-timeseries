@@ -1,9 +1,30 @@
 //! The analysis lane: outlier detection, and standalone label searches, `TS.QUERYLABELS`,
 //! `TS.QUERYINDEX` and range-filtered `TS.CARD` reads too large for the main thread.
 //!
-//! A [`BoundedExecutor`] rather than the shared pool: an analysis job runs for a long time,
-//! and would hold a shared worker that GIL holders wait on (R2 in `common::threads`). Bounded,
-//! so a burst of large requests is refused rather than queued without limit.
+//! Analysis commands (`TS.TREND`, `TS.DECOMPOSE`, `TS.PERIODS`, `TS.STATIONARITY`,
+//! `TS.AUTOCORRELATION`, `TS.XCORR`, `TS.FEATURES`, and the forecasting family) split their
+//! work into a pure `compute` step and a `reply` step. Small inputs run both inline on the main
+//! thread, which keeps the common case cheap; above a per-command work threshold the client
+//! is blocked and both steps run on the analysis lane, so a large input can never stall
+//! the server. Either way the reply code is written once against [`AnalysisCtx`].
+//!
+//! The lane is a [`BoundedExecutor`] rather than a pool: an analysis job runs for a long time,
+//! and would hold a shared-pool worker that GIL holders wait on (R2 in `common::threads`), and
+//! its `STORE` step takes the GIL, which no pool worker may (R1). Bounded, so a burst of large
+//! requests is refused at once (`too many queued jobs`) rather than queued without limit. A
+//! job fans out on the shared pool (`par_rayon`), never on a pool of its own: a worker waiting
+//! on its own pool would pick up a whole queued analysis job and run it first.
+//!
+//! Where the client cannot be blocked — inside `MULTI`/`EXEC`, a Lua script or a module's
+//! `RM_Call` — everything runs inline instead. Blocking such a client makes the server answer
+//! with an error while the job still runs (and may still `STORE`), and some of those contexts
+//! trip a server assert.
+//!
+//! Inline there means on the main thread, which nothing can cancel and no `TIMEOUT` reaches, so
+//! the size of the work is capped instead: past [`WorkLimits::unblockable_max`] the command is
+//! refused with a pointer to running it outside the transaction. The cap is far above the
+//! threshold for going to the lane (that threshold is about latency; this one is about not
+//! freezing the server), and is set per command from how long its work takes.
 
 use crate::common::acl::caller_user_name;
 use crate::common::context::{get_current_db, is_blocking_denied};
@@ -16,7 +37,7 @@ use crate::series::index::{
 };
 use crate::series::request_types::MetaDateRangeFilter;
 use std::sync::atomic::{AtomicBool, Ordering};
-use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyValue};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyValue};
 
 /// Jobs waiting for an analysis worker before new ones are refused.
 const ANALYSIS_QUEUE_CAPACITY: usize = 256;
@@ -41,12 +62,45 @@ pub(crate) fn panic_next_analysis_job() {
     PANIC_NEXT_ANALYSIS_JOB.store(true, Ordering::Relaxed);
 }
 
-/// Blocks the client of `ctx` and runs `job` on the analysis lane, which answers it.
-///
-/// The queue place is reserved before the client is blocked, so a busy lane is an ordinary
-/// error reply (`TSDB: <what>: too many queued jobs (limit N)`). A job that panics, or ends
-/// without replying, is answered with an error when its reply context drops; the cause goes
-/// to the server log.
+/// Analysis jobs queued or running on the lane. A job abandoned by a client timeout keeps
+/// running, so this is how tests (via `TS._DEBUG ANALYSIS_JOBS`) wait for the lane to drain
+/// before checking that such a job left no trace.
+pub(crate) fn analysis_jobs_in_flight() -> usize {
+    let stats = ANALYSIS_EXECUTOR.stats();
+    stats.queued + stats.running
+}
+
+/// Reserves a place on the analysis lane, blocks the client with `block`, and queues `job`,
+/// which answers it. The place is reserved first, so a busy lane is an ordinary error reply
+/// (`TSDB: <what>: too many queued jobs (limit N)`) and no client is blocked for a job that
+/// will not run. A job that panics, or ends without replying, is answered with an error when
+/// its reply context drops; the cause goes to the server log.
+fn spawn_on_lane<J>(
+    ctx: &Context,
+    what: &str,
+    block: impl FnOnce(&Context) -> BlockedClient,
+    job: J,
+) -> ValkeyResult<()>
+where
+    J: FnOnce(&ThreadSafeReplyContext) + Send + 'static,
+{
+    let slot = ANALYSIS_EXECUTOR
+        .try_reserve()
+        .map_err(|rejected| ValkeyError::String(format!("TSDB: {what}: {rejected}")))?;
+    let blocked_client = block(ctx);
+    slot.spawn(move || {
+        let thread_ctx = ThreadSafeReplyContext::with_blocked_client(blocked_client);
+        if PANIC_NEXT_ANALYSIS_JOB.swap(false, Ordering::Relaxed) {
+            panic!("TS._DEBUG PANIC_NEXT_ANALYSIS_JOB");
+        }
+        job(&thread_ctx);
+    });
+    Ok(())
+}
+
+/// Blocks the client of `ctx` and runs `job` on the analysis lane, which answers it. For a
+/// command with its own inline/background split and no deadline (`TS.OUTLIERS`); analysis
+/// commands with a `TIMEOUT` go through [`run_analysis`].
 ///
 /// A client that cannot be blocked (inside `MULTI`, a script, or an `RM_Call` without the K
 /// flag) is refused: the server asserts on blocking one. Callers run such requests inline
