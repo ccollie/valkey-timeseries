@@ -175,16 +175,42 @@ pub fn create_series(
 
     let index = guard.deref();
 
-    // A `__name__` label opts in to Prometheus semantics, where a series *is* its label set: refuse
-    // a second series with exactly the same labels.
-    if ts.labels.get_value(METRIC_NAME_LABEL).is_some()
-        && has_series_with_label_set(ctx, index, &ts.labels)
-    {
-        return Err(ValkeyError::Str(error_consts::DUPLICATE_SERIES));
-    }
+    check_metric_name_unique(ctx, index, &ts.labels)?;
 
     index.index_timeseries(&ts, key.iter().as_slice());
     Ok(ts)
+}
+
+/// Fails with `DUPLICATE_SERIES` when `labels` would collide with an existing series.
+///
+/// A `__name__` label opts in to Prometheus semantics, where a series *is* its label set: refuse
+/// a second series with exactly the same labels. Without one any number of series may share a
+/// label set.
+fn check_metric_name_unique(
+    ctx: &Context,
+    index: &TimeSeriesIndex,
+    labels: &MetricName,
+) -> ValkeyResult<()> {
+    if labels.get_value(METRIC_NAME_LABEL).is_some()
+        && has_series_with_label_set(ctx, index, labels)
+    {
+        return Err(ValkeyError::Str(error_consts::DUPLICATE_SERIES));
+    }
+    Ok(())
+}
+
+/// Fails with the error [`create_series`] would return for `options`, without creating
+/// anything. For a command that must know a destination can be created before it changes
+/// any other key.
+///
+/// The key's own state (an existing series is simply written to, a key of another type is
+/// `WRONGTYPE`) is not looked at here; that is the caller's to check.
+pub fn check_series_creatable(ctx: &Context, options: &TimeSeriesOptions) -> ValkeyResult<()> {
+    let Some(labels) = &options.labels else {
+        return Ok(());
+    };
+    let guard = get_db_index(get_current_db(ctx));
+    check_metric_name_unique(ctx, guard.deref(), &MetricName::new(labels))
 }
 
 pub fn create_and_store_internal(
