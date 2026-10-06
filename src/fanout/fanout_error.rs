@@ -160,6 +160,14 @@ pub(super) const UNSUPPORTED_FEATURES_ERROR: &str = "A multi-shard command faile
 pub(super) const INVALID_DB_ERROR: &str = "Invalid database";
 pub(super) const BUSY_ERROR: &str =
     "A multi-shard command failed because a node has too many fanout requests queued; retry later";
+pub(super) const QUERY_LIMIT_ERROR: &str = "Query resource limit exceeded";
+/// The texts every query-limit refusal starts with. They carry the observed count and the
+/// limit after the text, so they are matched by prefix rather than by equality.
+const QUERY_LIMIT_ERROR_PREFIXES: [&str; 3] = [
+    error_consts::PROMQL_MAX_SERIES_ERROR,
+    error_consts::PROMQL_MAX_POINTS_PER_SERIES_ERROR,
+    error_consts::PROMQL_TOO_MANY_SAMPLES_ERROR,
+];
 
 impl ErrorKind {
     /// An outcome the client sees and can act on (a denial, a busy or swapped
@@ -298,6 +306,13 @@ impl FanoutError {
                 error_consts::FANOUT_ANSWER_LOST,
                 node.socket_address
             ),
+        }
+    }
+
+    pub fn query_limit<S: Into<String>>(description: S) -> Self {
+        Self {
+            message: description.into(),
+            kind: ErrorKind::QueryLimit,
         }
     }
 
@@ -975,5 +990,25 @@ mod tests {
         assert_eq!(ErrorKind::DatabaseSwapped as u8, 13);
         assert_eq!(ErrorKind::AnswerLost as u8, 14);
         assert_eq!(ErrorKind::Custom as u8, 255);
+    }
+
+    /// A limit refusal carries its count and limit inline, so it is classified by prefix.
+    /// Getting this wrong is invisible in a test of the limit itself: the shard still
+    /// refuses, but the coordinator replaces the message with "Internal error in fanout
+    /// operation", and the operator loses the two numbers that say what to change.
+    #[test]
+    fn query_limit_errors_are_classified_and_keep_their_message() {
+        for prefix in QUERY_LIMIT_ERROR_PREFIXES {
+            let message = format!("{prefix}: 12 > 10");
+            for raw in [message.clone(), format!("ERR {message}")] {
+                let error = FanoutError::from(raw.as_str());
+                assert_eq!(error.kind, ErrorKind::QueryLimit, "{raw}");
+                assert_eq!(error.message, message);
+                assert_eq!(error.to_string(), message);
+            }
+        }
+        // Only at the start: a message that merely quotes one is someone else's error.
+        let quoted = format!("failed: {}", error_consts::PROMQL_MAX_SERIES_ERROR);
+        assert_eq!(FanoutError::from(quoted.as_str()).kind, ErrorKind::Custom);
     }
 }
