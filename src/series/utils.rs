@@ -13,8 +13,8 @@ use crate::series::compaction::note_cross_slot_destination;
 use crate::series::index::{TimeSeriesIndex, get_db_index, next_timeseries_id};
 use crate::series::series_data_type::VK_TIME_SERIES_TYPE;
 use crate::series::{
-    CompactionRule, SeriesGuard, SeriesGuardMut, SeriesLink, TimeSeries, TimeSeriesOptions,
-    create_compaction_rules_from_config,
+    CompactionRule, DestinationWriteMode, DuplicatePolicy, SeriesGuard, SeriesGuardMut, SeriesLink,
+    TimeSeries, TimeSeriesOptions, create_compaction_rules_from_config,
 };
 use std::ops::Deref;
 use std::time::Duration;
@@ -272,17 +272,122 @@ pub fn create_and_store_series<'a>(
     // that path reads as the create path did (TS.ADD sends itself bare, see its
     // `replicate_and_notify`). `TS.CREATE` here, not `replicate_verbatim`: that would copy the
     // *write's* argv and apply it twice.
-    let create_args = resolved_create_args(ctx, &series);
-    let mut replication_args: Vec<&ValkeyString> = Vec::with_capacity(create_args.len() + 1);
-    replication_args.push(key);
-    replication_args.extend(create_args.iter());
-    ctx.replicate("TS.CREATE", replication_args.as_slice());
+    replicate_resolved_create(ctx, key, &series);
 
     if add_compactions {
         // If compactions are enabled, add the default compaction rules
         add_default_compactions(ctx, &mut series, key)?
     }
     Ok(series)
+}
+
+/// Opens the STORE destination `key`, creating it from `options` (plus the configured
+/// default compactions) when missing. Returns the series and whether it was created.
+///
+/// No ACL check: the destination's permissions are checked on the main thread before the
+/// command runs. A new destination is replicated the way an auto-create is, as a resolved
+/// `TS.CREATE` followed by its policy destinations and rules, all ahead of the caller's own
+/// replication of the write, which therefore finds the destination already there on a replica
+/// (a replica never applies the policy itself). `ts.create` still fires for a new destination.
+fn get_or_create_store_destination<'a>(
+    ctx: &'a Context,
+    key: &ValkeyString,
+    options: TimeSeriesOptions,
+) -> ValkeyResult<(SeriesGuardMut<'a>, bool)> {
+    if let Some(series) = try_get_timeseries_mut(ctx, key, None)? {
+        return Ok((series, false));
+    }
+    create_and_store_internal(ctx, key, options, true)?;
+    let mut series = get_timeseries_mut(ctx, key, None)?;
+    if is_real_user_client(ctx) {
+        replicate_resolved_create(ctx, key, &series);
+    }
+    add_default_compactions(ctx, &mut series, key)?;
+    Ok((series, true))
+}
+
+/// What a STORE write did to its destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreWriteOutcome {
+    /// Samples accepted into the destination.
+    pub written: usize,
+    /// Whether the keyspace changed at all (the destination was created, cleared, or
+    /// written), i.e. whether the write has to be replicated.
+    pub changed: bool,
+}
+
+/// Writes STORE results to `dest_key`. With MERGE, samples are merged into an existing
+/// destination series (later samples win); without MERGE (overwrite mode), the destination is
+/// cleared first. `dest_opts` only applies when the destination has to be created.
+///
+/// Overwrite mode means the destination ends up holding exactly `samples`, so an empty result
+/// still empties an existing destination. It does not create a missing one: there is nothing
+/// to put in it, and an empty series would only appear to be a result. With MERGE an empty
+/// result changes nothing.
+///
+/// Neither checks ACLs nor replicates: callers check the destination on the main thread and
+/// replicate the effect themselves. Given the same keyspace and inputs this produces the same
+/// result on every node, which is what lets a replica apply it from `TS._STORE`.
+pub fn create_or_update_series_with_samples(
+    ctx: &Context,
+    dest_key: &ValkeyString,
+    dest_opts: TimeSeriesOptions,
+    write_mode: DestinationWriteMode,
+    samples: &[Sample],
+) -> ValkeyResult<StoreWriteOutcome> {
+    if samples.is_empty() {
+        if write_mode == DestinationWriteMode::Overwrite
+            && let Some(mut dest_series) = try_get_timeseries_mut(ctx, dest_key, None)?
+        {
+            let deleted = clear_series(ctx, dest_key, &mut dest_series)?;
+            if deleted > 0 {
+                notify_keyspace_event(ctx, c"ts.del", dest_key);
+            }
+            return Ok(StoreWriteOutcome {
+                written: 0,
+                changed: deleted > 0,
+            });
+        }
+        return Ok(StoreWriteOutcome::default());
+    }
+    let (mut dest_series, created) = get_or_create_store_destination(ctx, dest_key, dest_opts)?;
+
+    let mut delete_count = 0;
+    if write_mode == DestinationWriteMode::Overwrite {
+        // Clear the destination before writing
+        delete_count = clear_series(ctx, dest_key, &mut dest_series)?;
+    }
+
+    let policy_override =
+        (write_mode == DestinationWriteMode::Merge).then_some(DuplicatePolicy::KeepLast);
+
+    let merged = dest_series
+        .merge_samples_with_compaction(ctx, samples, policy_override)
+        .map_err(|e| ValkeyError::String(format!("TSDB: {e}")))?;
+
+    let written = merged.iter().filter(|r| r.is_ok()).count();
+    if delete_count > 0 {
+        notify_keyspace_event(ctx, c"ts.del", dest_key);
+    }
+    if written > 0 {
+        notify_keyspace_event(ctx, c"ts.add", dest_key);
+    }
+
+    Ok(StoreWriteOutcome {
+        written,
+        changed: created || delete_count > 0 || written > 0,
+    })
+}
+
+/// Removes every sample from a STORE destination, returning how many there were, and from the
+/// buckets of its compaction rules, which are computed from them.
+fn clear_series(ctx: &Context, key: &ValkeyString, series: &mut TimeSeries) -> ValkeyResult<usize> {
+    // Up to the last sample rather than `Timestamp::MAX`: it is the same set of samples, and a
+    // range that ends at the type's limit is one bucket arithmetic need not be asked to handle.
+    let last = series.last_timestamp();
+    series
+        .remove_range_with_compaction(ctx, key, 0, last)
+        .map_err(|e| ValkeyError::String(format!("TSDB: {e}")))
 }
 
 /// `TS.CREATE` options that recreate `series` exactly, every configuration-derived default
@@ -370,6 +475,16 @@ fn metric_text(series: &TimeSeries) -> Option<String> {
 /// Applies `ts-compaction-policy` to a series a write command just auto-created: creates each
 /// destination the policy names and attaches its rule, replicating both as the explicit
 /// `TS.CREATE` + `TS.CREATERULE` a client would have issued.
+/// Replicates the creation of `series` (stored at `key`) as a `TS.CREATE` carrying
+/// [`resolved_create_args`].
+fn replicate_resolved_create(ctx: &Context, key: &ValkeyString, series: &TimeSeries) {
+    let create_args = resolved_create_args(ctx, series);
+    let mut replication_args: Vec<&ValkeyString> = Vec::with_capacity(create_args.len() + 1);
+    replication_args.push(key);
+    replication_args.extend(create_args.iter());
+    ctx.replicate("TS.CREATE", replication_args.as_slice());
+}
+
 fn add_default_compactions(
     ctx: &Context,
     series: &mut TimeSeries,
