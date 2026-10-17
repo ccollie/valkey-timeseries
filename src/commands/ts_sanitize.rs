@@ -172,6 +172,7 @@ pub fn ts_sanitize_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     // --- Write sanitized samples back to the source series ---
     write_back(
         ctx,
+        &key,
         &mut series,
         start_ts,
         end_ts,
@@ -286,6 +287,7 @@ fn diff_range(original: &[Sample], result: &[Sample]) -> RangeChanges {
 /// happens to precede it and drop some of them.
 fn write_back(
     ctx: &Context,
+    key: &ValkeyString,
     series: &mut TimeSeries,
     start_ts: i64,
     end_ts: i64,
@@ -296,7 +298,7 @@ fn write_back(
         return overwrite(ctx, series, &changes.changed);
     }
     series
-        .remove_range_with_compaction(ctx, start_ts, end_ts)
+        .remove_range_with_compaction(ctx, key, start_ts, end_ts)
         .map_err(|e| ValkeyError::String(format!("TSDB: {e}")))?;
     let mut kept = result.to_vec();
     kept.sort_by_key(|s| s.timestamp);

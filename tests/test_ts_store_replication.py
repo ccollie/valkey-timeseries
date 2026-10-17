@@ -326,13 +326,12 @@ class TestTimeSeriesStoreReplication(ReplicationTestCase):
     BUCKET_MS = 10_000
 
     def use_compaction_policy(self):
-        """Give `dst` (only) a default count rule, on the primary and on the replica.
+        """Give `dst` (only) a default count rule, on the primary alone.
 
-        The configuration is per node, and the replica creates `dst` itself when it applies the
-        replicated write, so it needs the policy as much as the primary does.
+        A replica never applies the policy: the primary replicates the new destination, its rule
+        series and the rule ahead of the write, so the replica holds the same rule without it.
         """
-        for client in (self.client, self.replica):
-            client.execute_command("CONFIG", "SET", "ts.ts-compaction-policy", self.COMPACTION_POLICY)
+        self.client.execute_command("CONFIG", "SET", "ts.ts-compaction-policy", self.COMPACTION_POLICY)
 
     def compaction_child(self, client, key="dst"):
         info = client.execute_command("TS.INFO", key)
