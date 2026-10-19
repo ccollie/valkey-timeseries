@@ -98,6 +98,7 @@ impl ErrorKind {
         ErrorKind::Busy,
         ErrorKind::DatabaseSwapped,
         ErrorKind::AnswerLost,
+        ErrorKind::QueryLimit,
         ErrorKind::Custom,
     ];
 
@@ -121,6 +122,7 @@ impl ErrorKind {
             ErrorKind::DatabaseSwapped => 13,
             ErrorKind::AnswerLost => 14,
             ErrorKind::Custom => 15,
+            ErrorKind::QueryLimit => 14,
         }
     }
 
@@ -142,6 +144,7 @@ impl ErrorKind {
             ErrorKind::Busy => "busy",
             ErrorKind::DatabaseSwapped => "database_swapped",
             ErrorKind::AnswerLost => "answer_lost",
+            ErrorKind::QueryLimit => "query_limit",
             ErrorKind::Custom => "custom",
         }
     }

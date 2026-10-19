@@ -1201,6 +1201,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
         assert 'fanout_errors_database_swapped_total' in errors
         assert 'fanout_errors_answer_lost_total' in errors
         assert 'fanout_errors_key_permissions_total' in errors
+        assert 'fanout_errors_query_limit_total' in errors
 
     def test_asm_section(self):
         """The ASM optimize task carries the full task lifecycle under `asm_`, next to its work
