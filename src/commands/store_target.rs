@@ -16,7 +16,7 @@
 
 use crate::commands::command_parser::StoreOptions;
 use crate::common::Sample;
-use crate::series::acl::check_key_permissions;
+use crate::common::acl::check_key_permissions;
 use crate::series::{
     DestinationWriteMode, TimeSeriesOptions, check_series_creatable,
     create_or_update_series_with_samples, try_get_timeseries,

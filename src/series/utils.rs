@@ -1,3 +1,4 @@
+use crate::common::Sample;
 use crate::common::acl::{KeyAccess, check_key_permissions};
 use crate::common::constants::METRIC_NAME_LABEL;
 use crate::common::context::{
