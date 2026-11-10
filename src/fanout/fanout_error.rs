@@ -519,6 +519,13 @@ fn convert_from_string(err: &str) -> FanoutError {
             kind: ErrorKind::Permissions,
             message: err.to_string(),
         },
+        QUERY_LIMIT_ERROR => ErrorKind::QueryLimit.into(),
+        _ if QUERY_LIMIT_ERROR_PREFIXES
+            .iter()
+            .any(|prefix| err.starts_with(prefix)) =>
+        {
+            FanoutError::query_limit(err)
+        }
         _ => FanoutError::custom(err.to_string()),
     }
 }
