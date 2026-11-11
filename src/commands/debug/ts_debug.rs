@@ -4,7 +4,7 @@ use super::index_memory::index_memory;
 use super::metrics::metrics_cmd;
 use super::string_pool_stats::string_pool_stats;
 use crate::commands::CommandArgIterator;
-use crate::commands::analysis_runner::panic_next_analysis_job;
+use crate::commands::analysis_runner::{analysis_jobs_in_flight, panic_next_analysis_job};
 use crate::commands::command_parser::parse_query_index_command_args;
 use crate::common::replies::*;
 use crate::fanout::{
@@ -201,6 +201,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "List config names (default) or VERBOSE details",
         ),
         (
+            "TS._DEBUG ANALYSIS_JOBS",
+            "Number of analysis jobs queued or running on the analysis lane",
+        ),
+        (
             "TS._DEBUG PANIC_NEXT_ANALYSIS_JOB",
             "Make the next job on the analysis lane panic (tests the error reply)",
         ),
@@ -245,6 +249,11 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
         "HELP" => help_cmd(ctx, &mut itr),
         "LIST_CONFIGS" => list_configs_cmd(ctx, &mut itr),
+        "ANALYSIS_JOBS" => {
+            itr.done()?;
+            reply_with_integer(ctx, analysis_jobs_in_flight() as i64);
+            Ok(())
+        },
         "PANIC_NEXT_ANALYSIS_JOB" => {
             itr.done()?;
             panic_next_analysis_job();

@@ -168,7 +168,7 @@ pub fn parse_duration_arg(arg: &ValkeyString) -> ValkeyResult<Duration> {
         return Ok(Duration::from_millis(value as u64));
     }
     let value_str = arg.to_string_lossy();
-    parse_duration(&value_str)
+    parse_nonnegative_duration(&value_str)
 }
 
 /// Parse a bucket duration (the `AGGREGATION <aggregator> <bucketDuration>` operand,
