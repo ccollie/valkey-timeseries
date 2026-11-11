@@ -544,3 +544,21 @@ def parse_labelstats_totals(response):
         totals[key] = int(value)
     return totals
 
+
+def wait_for_analysis_pool_idle(client, timeout: float = 60.0) -> None:
+    """Wait until no analysis job is queued or running on the module's analysis lane.
+
+    A job whose client timed out keeps running in the background, so asserting that it left
+    no trace (for example, that it did not STORE) only means something once it has finished.
+    Polls `TS._DEBUG ANALYSIS_JOBS`, enabling debug mode for the duration.
+    """
+    previous = client.execute_command("CONFIG", "GET", "ts.debug-mode")[1]
+    client.execute_command("CONFIG", "SET", "ts.debug-mode", "yes")
+    try:
+        deadline = time.monotonic() + timeout
+        while client.execute_command("TS._DEBUG", "ANALYSIS_JOBS") != 0:
+            if time.monotonic() > deadline:
+                raise AssertionError(f"analysis lane still busy after {timeout}s")
+            time.sleep(0.05)
+    finally:
+        client.execute_command("CONFIG", "SET", "ts.debug-mode", previous)
