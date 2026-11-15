@@ -225,6 +225,7 @@ pub struct RegexMatcher {
 }
 
 impl RegexMatcher {
+    pub(crate) fn new(regex: CompiledRegex, value: String) -> Self {
     /// Build a matcher from hints the caller already derived from `value`.
     pub(crate) fn with_hints(
         regex: CompiledRegex,
@@ -783,6 +784,12 @@ impl DerefMut for FilterList {
 impl From<Vec<LabelFilter>> for FilterList {
     fn from(value: Vec<LabelFilter>) -> Self {
         Self::new(value)
+    }
+}
+
+impl From<SmallVec<[LabelFilter; 3]>> for FilterList {
+    fn from(value: SmallVec<[LabelFilter; 3]>) -> Self {
+        Self(value)
     }
 }
 
