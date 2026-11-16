@@ -1099,7 +1099,8 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     HISTOGRAMS = {'fanout_duration_seconds'} | {
         f'task_{task}_duration_seconds' for task in TASKS
     } | {f'asm_{task}_duration_seconds' for task in ASM_TASKS} | {
-        'index_reconciliation_duration_seconds'}
+        'index_reconciliation_duration_seconds'} | {
+        f'promql_{name}_seconds' for name in ('queue_wait', 'parse_duration', 'eval_duration')}
     DOUBLE_GAUGES = {'clustermap_refresh_interval_seconds',
                      'clustermap_age_seconds'}
     DURATION_BUCKETS = 24
