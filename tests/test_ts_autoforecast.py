@@ -875,9 +875,14 @@ class TestAutoForecast(ValkeyTimeSeriesTestCaseBase):
 
     # ── TIMEOUT and the analysis pool ────────────────────────────────────
 
+    # Seasonal ETS alone: a few seconds (release build). With the default families the
+    # seasonal ARIMA candidate would take minutes (anofox-forecast 0.23), longer than
+    # `wait_for_analysis_pool_idle` waits for the abandoned job.
+    SLOW_SEARCH = ["HORIZON", "3", "SEASONALITY", "AUTO", "MODELS", "ETS"]
+
     def _slow_series(self, key: str, count: int = 4000) -> None:
-        """A series on which `SEASONALITY AUTO` takes a couple of seconds
-        (release build), so a short TIMEOUT is guaranteed to fire."""
+        """A series on which `SLOW_SEARCH` takes a few seconds (release build), so a
+        short TIMEOUT is guaranteed to fire."""
         pipe = self.client.pipeline(transaction=False)
         for i in range(count):
             value = 10 + math.sin(i / 7.0) * 3 + math.cos(i / 101.0) * 2 + i * 0.001
@@ -894,8 +899,7 @@ class TestAutoForecast(ValkeyTimeSeriesTestCaseBase):
         # machine: getting the error at all shows the reply did not wait for the job.
         with pytest.raises(ResponseError, match="timed out before the result was ready"):
             self.client.execute_command(
-                "TS.AUTOFORECAST", key, "-", "+", "HORIZON", "3",
-                "SEASONALITY", "AUTO", "TIMEOUT", "1"
+                "TS.AUTOFORECAST", key, "-", "+", *self.SLOW_SEARCH, "TIMEOUT", "1"
             )
 
         # The server stays responsive while the abandoned job finishes.
@@ -911,8 +915,8 @@ class TestAutoForecast(ValkeyTimeSeriesTestCaseBase):
 
         with pytest.raises(ResponseError, match="timed out before the result was ready"):
             self.client.execute_command(
-                "TS.AUTOFORECAST", key, "-", "+", "HORIZON", "3",
-                "SEASONALITY", "AUTO", "TIMEOUT", "1", "STORE", store_key
+                "TS.AUTOFORECAST", key, "-", "+", *self.SLOW_SEARCH, "TIMEOUT", "1",
+                "STORE", store_key
             )
         wait_for_analysis_pool_idle(self.client)
         assert self.client.execute_command("EXISTS", store_key) == 0
@@ -929,14 +933,12 @@ class TestAutoForecast(ValkeyTimeSeriesTestCaseBase):
             self.client.execute_command("CONFIG", "SET", name, "1")
             with pytest.raises(ResponseError, match="timed out before the result was ready"):
                 self.client.execute_command(
-                    "TS.AUTOFORECAST", key, "-", "+", "HORIZON", "3",
-                    "SEASONALITY", "AUTO"
+                    "TS.AUTOFORECAST", key, "-", "+", *self.SLOW_SEARCH
                 )
             wait_for_analysis_pool_idle(self.client)
 
             result = self.client.execute_command(
-                "TS.AUTOFORECAST", key, "-", "+", "HORIZON", "3",
-                "SEASONALITY", "AUTO", "TIMEOUT", "0"
+                "TS.AUTOFORECAST", key, "-", "+", *self.SLOW_SEARCH, "TIMEOUT", "0"
             )
             assert len(get_forecast_values(parse_forecast_response(result))) == 3
         finally:

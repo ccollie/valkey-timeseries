@@ -13,6 +13,7 @@ use crate::commands::forecast_utils::{
 };
 use crate::commands::store_target::{StoreTarget, report_store_key_positions};
 use crate::commands::utils::reply_with_double_array;
+use crate::common::context::is_blocking_denied;
 use crate::common::replies::{ReplyContext, reply_with_str};
 use anofox_forecast::core::TimeSeries as ForecastTimeSeries;
 use anofox_forecast::models::auto_forecast::{AutoForecast, AutoForecastConfig};
@@ -97,7 +98,7 @@ pub(crate) fn ts_autoforecast_cmd(ctx: &Context, args: Vec<ValkeyString>) -> Val
     let mut args = args.into_iter().skip(1).peekable();
 
     let series = parse_timeseries_for_forecast(ctx, &mut args)?;
-    let options = parse_autoforecast_args(ctx, &source_key, &mut args)?;
+    let mut options = parse_autoforecast_args(ctx, &source_key, &mut args)?;
     let sample_count = series.primary_values().len();
     if let Some(period) = options.config.seasonal_period
         && period > sample_count
@@ -113,10 +114,22 @@ pub(crate) fn ts_autoforecast_cmd(ctx: &Context, args: Vec<ValkeyString>) -> Val
         .map(|_| store_anchor(&series, options.horizon))
         .transpose()?;
 
+    // Only where the client cannot be blocked: elsewhere the search runs on the lane, and an
+    // AUTO period is detected there rather than on the main thread.
+    let work = if is_blocking_denied(ctx) {
+        check_unblockable_search(&series, &mut options)?
+    } else {
+        search_work(
+            sample_count,
+            options.config.seasonal_period,
+            options.config.include_arima,
+        )
+    };
+
     let timeout = options.timeout;
     run_analysis_in_background(
         ctx,
-        sample_count,
+        work,
         UNBLOCKABLE,
         timeout,
         move || {
@@ -143,10 +156,65 @@ pub(crate) fn ts_autoforecast_cmd(ctx: &Context, args: Vec<ValkeyString>) -> Val
     )
 }
 
-/// The model search always runs on the pool where the client can be blocked. Where it cannot, it
-/// runs on the main thread, so the range is held to what takes about 1 s there: the search is
-/// ~75–100 µs a sample whichever families are enabled (release build).
-const UNBLOCKABLE: WorkLimits = WorkLimits::background_only(10_000, "samples");
+/// The model search always runs on the lane where the client can be blocked. Where it cannot, it
+/// runs on the main thread, so its estimated cost ([`search_work`]) is held to about 1 s there,
+/// and seasonal ARIMA is refused outright ([`check_unblockable_search`]).
+const UNBLOCKABLE: WorkLimits = WorkLimits::background_only(1_000_000, "µs (estimated)");
+
+/// The search's cost a sample without a seasonal period, upper bounds on what was measured
+/// (release build, anofox-forecast 0.23): 50–300 µs with ARIMA among the families (it is the
+/// expensive one), ~36 µs without.
+const SEARCH_US_PER_SAMPLE: usize = 250;
+const SEARCH_US_PER_SAMPLE_WITHOUT_ARIMA: usize = 50;
+
+/// Estimated microseconds of model search over `samples` with `seasonal_period`, for searches
+/// other than seasonal ARIMA, which no estimate bounds. A seasonal period adds to the cost a
+/// sample: little up to 24, where seasonal ETS stays cheap (tens of ms at 500 samples), ~100 µs
+/// a period unit past it (2.2 s at 500 samples and period 44).
+fn search_work(samples: usize, seasonal_period: Option<usize>, include_arima: bool) -> usize {
+    let base = if include_arima {
+        SEARCH_US_PER_SAMPLE
+    } else {
+        SEARCH_US_PER_SAMPLE_WITHOUT_ARIMA
+    };
+    let seasonal = match seasonal_period {
+        Some(p) if p > 24 => p.saturating_mul(100),
+        Some(p) => p * 20,
+        None => 0,
+    };
+    samples.saturating_mul(base.saturating_add(seasonal))
+}
+
+/// Holds a search where the client cannot be blocked, which runs on the main thread, to what
+/// [`UNBLOCKABLE`] allows. `SEASONALITY AUTO` is resolved here, so the estimate counts the
+/// period the search will use; the range is checked first, since detecting it costs a pass.
+///
+/// Seasonal ARIMA is refused at any size: in anofox-forecast 0.23 each cross-validation fold
+/// reruns R's stepwise `auto.arima`, which took 2 s to nearly 3 minutes on a few hundred
+/// samples depending on the period and the path it takes, with no option to bound it.
+fn check_unblockable_search(
+    series: &ForecastTimeSeries,
+    options: &mut AutoForecastOptions,
+) -> ValkeyResult<usize> {
+    let values = series.primary_values();
+    let arima = options.config.include_arima;
+    UNBLOCKABLE.check_unblockable(search_work(values.len(), None, arima))?;
+    if options.auto_seasonality && options.config.seasonal_period.is_none() {
+        options.config.seasonal_period = dominant_period(values);
+        options.auto_seasonality = false;
+    }
+    let period = options.config.seasonal_period.filter(|&p| p > 1);
+    if arima && period.is_some() {
+        return Err(ValkeyError::Str(
+            "TSDB: seasonal ARIMA cannot run inside MULTI, a script or a module call, where its \
+             search would hold the server for minutes; run the command outside of it, or leave \
+             ARIMA out of MODELS",
+        ));
+    }
+    let work = search_work(values.len(), period, arima);
+    UNBLOCKABLE.check_unblockable(work)?;
+    Ok(work)
+}
 
 fn parse_autoforecast_args(
     ctx: &Context,
@@ -323,5 +391,33 @@ mod tests {
         assert!(!config.include_mfles);
         assert!(!config.include_mstl);
         assert_eq!(config.seasonal_period, Some(12));
+    }
+
+    #[test]
+    fn unblockable_search_without_a_period_holds_4_000_samples_or_20_000_without_arima() {
+        let fits = |samples, arima| {
+            UNBLOCKABLE
+                .check_unblockable(search_work(samples, None, arima))
+                .is_ok()
+        };
+        assert!(fits(4_000, true) && !fits(4_001, true));
+        assert!(fits(20_000, false) && !fits(20_001, false));
+    }
+
+    #[test]
+    fn a_long_period_costs_far_more_a_sample_than_a_short_one() {
+        // Seasonal ETS: tens of ms at period 24, seconds at 44 (500 samples).
+        let fits = |period| {
+            UNBLOCKABLE
+                .check_unblockable(search_work(500, Some(period), false))
+                .is_ok()
+        };
+        assert!(fits(24) && !fits(44));
+        assert!(search_work(500, Some(44), false) > 5 * search_work(500, Some(24), false));
+    }
+
+    #[test]
+    fn search_work_saturates() {
+        assert_eq!(search_work(usize::MAX, Some(usize::MAX), true), usize::MAX);
     }
 }

@@ -114,24 +114,25 @@ class TestTrendInlineThreshold(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
 class TestStationarityLagsRouting(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
     """TS.STATIONARITY counts the lags it runs in its work, not just the samples.
 
-    Each lag is a pass over the data, so `TEST adf LAGS 1000` over 50,000 samples is ~170 ms
-    (release build) against ~7 ms for the default lags. The work used to be the sample count
-    alone, so that call ran inline, on the main thread, like the cheap one.
+    ADF's lag search refits its regression at every lag, so its cost is cubic in the lags:
+    `TEST adf LAGS 100` over 3,000 samples is ~0.6 s (release build, anofox-forecast 0.23)
+    against ~3 ms for the default lags. The work used to be the sample count alone, so that
+    call ran inline, on the main thread, like the cheap one.
     """
 
-    COUNT = 50_000
+    COUNT = 3_000
 
     def test_many_lags_over_a_range_that_used_to_be_inline_go_to_the_pool(self):
         create_large_seasonal_series(self.client, "s", count=self.COUNT)
-        argv = ["TS.STATIONARITY", "s", "-", "+", "TEST", "adf", "LAGS", 1000]
+        argv = ["TS.STATIONARITY", "s", "-", "+", "TEST", "adf", "LAGS", 100]
         with self.slowlog_threshold(20_000):
-            # Control: forced inline it holds the main thread for ~170 ms, so the slowlog
+            # Control: forced inline it holds the main thread for ~0.6 s, so the slowlog
             # sees it. Without this the absence below would prove nothing.
             self.client.execute_command("SLOWLOG", "RESET")
             self.client.execute_command(
-                "EVAL", "return redis.call('TS.STATIONARITY','s','-','+','TEST','adf','LAGS',1000)", 0
+                "EVAL", "return redis.call('TS.STATIONARITY','s','-','+','TEST','adf','LAGS',100)", 0
             )
-            assert self.slowlogged(b"eval"), "ADF with 1000 lags over 50,000 samples is slow"
+            assert self.slowlogged(b"eval"), "ADF with 100 lags over 3,000 samples is slow"
 
             self.client.execute_command("SLOWLOG", "RESET")
             result = self.client.execute_command(*argv)

@@ -87,9 +87,10 @@ results, plus an overall conclusion:
 Number of lags to use in the test (integer from 0 to 1000). Only valid when `TEST` is
 `adf` or `kpss`. `TEST` and `LAGS` may appear in either order.
 
-- For `adf`: The maximum lag considered; the lag actually used is chosen by AIC from 1 up to
-  this value (capped at `n/2 - 1`). If omitted, the maximum is `(n-1)^(1/3)`, where `n` is the
-  number of observations.
+- For `adf`: The maximum lag considered; the lag actually used is chosen by AIC from 0 up to
+  this value (capped at `n/2 - 2`). If omitted, the maximum is `(n-1)^(1/3)`, where `n` is the
+  number of observations. The search refits the regression at every lag, so its cost grows
+  with the cube of this value (see [Complexity](#complexity)).
 - For `kpss`: The lags parameter for the HAC (heteroskedasticity and autocorrelation
   consistent) variance estimator, clamped to `1..n/2`. If omitted, `4*(n/100)^0.25` is used.
 
@@ -102,10 +103,10 @@ function uses its own internal defaults.
 <details open>
 <summary><code>TIMEOUT milliseconds</code></summary>
 
-Deadline for the command, in milliseconds. Work of up to about 8 ms (see
-[Complexity](#complexity); with the default lags, ranges of up to 50,000 samples for the
+Deadline for the command, in milliseconds. Work of up to about 5–13 ms (see
+[Complexity](#complexity); with the default lags, ranges of up to about 4,000 samples for the
 combined test) is computed inline (inside `MULTI`, a script or a module call, where the client
-cannot be blocked, up to about 0.9 s of work; more is refused, see the
+cannot be blocked, up to about 1 s of work; more is refused, see the
 [overview](../overview.md#running-the-analysis-commands)); larger requests run on the analysis lane (2–8 worker threads, from `ts-num-threads`) so they never stall the server, and the deadline applies to them. It is
 counted from when the request is accepted, so time spent queued behind other analysis work
 counts. When it elapses the client receives `TSDB: command timed out before the result was
@@ -151,19 +152,30 @@ A map with 4 top-level fields:
 
 ## Complexity
 
-`TS.STATIONARITY` reads the samples in the range and runs the selected statistical test(s),
-O(n × lags) in the number of observations. At least 10 observations are required
+`TS.STATIONARITY` reads the samples in the range and runs the selected statistical test(s):
+O(n × lags³) for ADF and O(n × lags) for KPSS. At least 10 observations are required
 (`TSDB: insufficient data for stationarity test. Need at least 10 samples, got <n>`).
 
-Each lag is a pass over the samples (four for ADF, whose lag search refits at every lag, one for
-KPSS), so the cost of a call is the samples times the passes. Without `LAGS` the tests use about
-`(n − 1)^(1/3)` lags (ADF) and `4 (n / 100)^(1/4)` (KPSS); an explicit `LAGS` is held to half
-the range. That is what decides where a call runs (see `TIMEOUT`): `TEST adf LAGS 1000` takes
-about 170 ms over 50,000 samples and is run on the pool, where the default lags take 7 ms and
-run inline. Where the client cannot be blocked, work is capped at about 0.9 s, e.g. `TEST adf
-LAGS 1000` over roughly 250,000 samples; the error is
-`TSDB: range too large to run inside MULTI, a script or a module call: … sample-passes exceeds
-the limit of 1000000000; run the command outside of it`.
+Work is counted in operations of about 1 ns each (0.6–1.6 ns measured). ADF's lag search fits
+the regression by least squares at every lag up to its maximum, and a fit with `k` regressors
+costs about `n k² / 2` operations, so the search is cubic in the lags: over 50,000 samples
+`LAGS 10` takes about 30 ms, `LAGS 50` 1.5 s and `LAGS 100` 11 s. KPSS makes one pass over the
+samples per lag. Without `LAGS` the tests use about `(n − 1)^(1/3)` lags (ADF) and
+`4 (n / 100)^(1/4)` (KPSS), so the combined test takes about 10 ms over 5,000 samples, 0.6 s over
+50,000 and 14 s over 200,000; an explicit `LAGS` is held to half the range.
+
+That is what decides where a call runs (see `TIMEOUT`): up to 8,000,000 operations inline, more
+on the analysis lane. Where the client cannot be blocked, work is capped at 700,000,000
+operations (about 1 s; e.g. the combined test over 50,000 samples, or `TEST adf LAGS 100` over
+3,234); the error is `TSDB: range too large to run inside MULTI, a script or a module call: …
+operations exceeds the limit of 700000000; run the command outside of it`.
+
+No call may ask for more than 40,000,000,000 operations (about 25–65 s), wherever it runs: a
+`TIMEOUT` abandons the reply but not the computation, so a larger one would hold an analysis
+worker until it finished. That refuses `TEST adf LAGS 1000` over more than about 1,000
+samples and the combined test over more than about 430,000, with
+`TSDB: stationarity test too large: … operations exceeds the limit of 40000000000; narrow the
+range or lower LAGS`.
 
 A constant series (all values equal) is reported as stationary without running the tests:
 `statistic` 0, `pValue` 1, `lags` 0 and all critical values 0. A range containing a NaN or

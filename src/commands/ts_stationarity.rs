@@ -125,6 +125,7 @@ pub fn ts_stationarity_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResu
     }
 
     let work = stationarity_work(values.len(), test_type, lags);
+    check_max_work(work)?;
     run_analysis(
         ctx,
         work,
@@ -147,54 +148,77 @@ pub fn ts_stationarity_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResu
     )
 }
 
-/// Work is counted in passes over the samples (see [`stationarity_work`]): ADF and KPSS are
-/// linear in the range and in the lags they use, at ~0.9 ns a sample-pass (release build; ADF
-/// ~3.5 ns a lag at 50k samples, KPSS ~0.9 ns). Up to `inline_max` (~8 ms; the combined test
-/// with default lags up to 50,000 samples) it runs on the main thread, anything bigger goes to
-/// the pool; where the client cannot be blocked the pool is not available and `unblockable_max`
-/// (about 0.9 s) is the most it will take, e.g. `TEST adf LAGS 1000` over ~250,000 samples.
+/// Work is counted in operations (see [`stationarity_work`]), measured at 0.6–1.6 ns each
+/// (release build, anofox-forecast 0.23; the high end is ADF over large, memory-bound designs).
+/// Up to `inline_max` (about 5–13 ms; the combined test with default lags up to ~4,000
+/// samples) it runs on the main thread, anything bigger goes to the lane; where the client
+/// cannot be blocked the lane is not available and `unblockable_max` (about 0.4–1.1 s) is the
+/// most it will take. Nothing runs past [`MAX_WORK`].
 const LIMITS: WorkLimits = WorkLimits {
-    inline_max: 8_500_000,
-    unblockable_max: 1_000_000_000,
-    unit: "sample-passes",
+    inline_max: 8_000_000,
+    unblockable_max: 700_000_000,
+    unit: "operations",
 };
 
-/// Passes over the samples ADF makes per lag: its AIC search computes two means, then the slope
-/// sums and then the residuals. KPSS makes one per lag (the autocovariance). Measured at 50k
-/// samples, ADF is ~3.5 ns a sample-lag and KPSS ~0.9 ns.
-const ADF_PASSES_PER_LAG: usize = 4;
-
-/// Passes either test makes outside its per-lag loop (means, partial sums, the final fit).
-const FIXED_PASSES: usize = 4;
+/// The most work a call may ask for, wherever it runs: about 25–65 s. A `TIMEOUT` abandons the
+/// reply but not the job, so without this a request ADF's search cannot finish in hours
+/// (`TEST adf LAGS 1000` over 50,000 samples) would hold a lane worker for that long.
+const MAX_WORK: usize = 40_000_000_000;
 
 /// The lags `adf_test` runs its AIC search up to: `LAGS`, or `(n - 1)^(1/3)` without it, held to
-/// `n / 2 - 1` and at least 1 (anofox-forecast 0.15.10).
+/// `n / 2 - 2` (one deterministic regressor, the constant; anofox-forecast 0.23).
 fn adf_lags(n: usize, lags: Option<usize>) -> usize {
     let default = (n.saturating_sub(1) as f64).powf(1.0 / 3.0).floor() as usize;
-    lags.unwrap_or(default)
-        .min((n / 2).saturating_sub(1))
-        .max(1)
+    lags.unwrap_or(default).min((n / 2).saturating_sub(2))
+}
+
+/// ADF's operations: its AIC search refits the regression by OLS at every lag from 0 to
+/// [`adf_lags`], then once more at the lag it picked. A fit with `k = lag + 2` regressors
+/// builds the normal equations (`n k² / 2`), copies the design and computes the residuals
+/// (`n k` each), and inverts the `k × k` system for the standard errors (`k³`), so the search
+/// is cubic in the lags: `LAGS 100` costs ~1,000 times `LAGS 10`.
+fn adf_work(n: usize, lags: Option<usize>) -> u128 {
+    let n = n as u128;
+    let fit = |k: u128| n * (k * k / 2 + 4 * k) + 7 * k * k * k / 6;
+    let max_k = adf_lags(n as usize, lags) as u128 + 2;
+    (2..=max_k).map(fit).sum::<u128>() + fit(max_k)
+}
+
+/// KPSS's operations: one pass over the samples per lag (the autocovariance), plus a few for
+/// the mean, the partial sums and the statistic.
+fn kpss_work(n: usize, lags: Option<usize>) -> u128 {
+    n as u128 * (kpss_lags(n, lags) as u128 + 4)
 }
 
 /// The lags `kpss_test` uses: `LAGS`, or `4 (n / 100)^(1/4)` without it, held to `n / 2` and at
-/// least 1 (anofox-forecast 0.15.10).
+/// least 1 (anofox-forecast 0.23).
 fn kpss_lags(n: usize, lags: Option<usize>) -> usize {
     let default = (4.0 * (n as f64 / 100.0).powf(0.25)).floor() as usize;
     lags.unwrap_or(default).min(n / 2).max(1)
 }
 
-/// How many passes over the `n` samples the test makes: each lag the test runs through is one
-/// more pass over the data (four for ADF), so `LAGS 1000` costs ~1000 times what `LAGS 1` does.
-/// The combined test runs both with their default lags (`LAGS` is not allowed with it).
-/// Saturating, so an absurd range cannot wrap into looking cheap.
+/// The operations the test makes over `n` samples ([`adf_work`], [`kpss_work`]). The combined
+/// test runs both with their default lags (`LAGS` is not allowed with it). Saturating, so an
+/// absurd range cannot wrap into looking cheap.
 fn stationarity_work(n: usize, test: TestType, lags: Option<usize>) -> usize {
-    let adf = n.saturating_mul(ADF_PASSES_PER_LAG * adf_lags(n, lags) + FIXED_PASSES);
-    let kpss = n.saturating_mul(kpss_lags(n, lags) + FIXED_PASSES);
-    match test {
-        TestType::Adf => adf,
-        TestType::Kpss => kpss,
-        TestType::Combined => adf.saturating_add(kpss),
+    let work = match test {
+        TestType::Adf => adf_work(n, lags),
+        TestType::Kpss => kpss_work(n, lags),
+        TestType::Combined => adf_work(n, None) + kpss_work(n, None),
+    };
+    usize::try_from(work).unwrap_or(usize::MAX)
+}
+
+/// Refuses a call whose work is past [`MAX_WORK`].
+fn check_max_work(work: usize) -> ValkeyResult<()> {
+    if work <= MAX_WORK {
+        return Ok(());
     }
+    Err(ValkeyError::String(format!(
+        "TSDB: stationarity test too large: {work} {} exceeds the limit of {MAX_WORK}; \
+         narrow the range or lower LAGS",
+        LIMITS.unit
+    )))
 }
 
 enum Outcome {
@@ -386,9 +410,12 @@ mod tests {
 
     #[test]
     fn adf_lags_bound_the_lag_the_crate_selects() {
+        // The search is cubic in the lags, so the large explicit LAGS only on short ranges,
+        // where they are clamped; a debug build would take hours at 5,000 samples.
         for n in [10, 11, 50, 100, 1_000, 5_000] {
             let values = series(n);
-            for lags in [None, Some(0), Some(3), Some(1_000)] {
+            let many = if n <= 100 { Some(1_000) } else { Some(30) };
+            for lags in [None, Some(0), Some(3), many] {
                 // The crate reports the lag its AIC search picked, up to the bound we count.
                 let picked = stationarity::adf_test(&values, lags).lags;
                 assert!(picked <= adf_lags(n, lags), "n={n} lags={lags:?}");
@@ -398,28 +425,26 @@ mod tests {
 
     #[test]
     fn explicit_lags_are_held_to_what_the_range_allows() {
-        assert_eq!(adf_lags(100, Some(1_000)), 49);
+        assert_eq!(adf_lags(100, Some(1_000)), 48);
         assert_eq!(kpss_lags(100, Some(1_000)), 50);
-        assert_eq!(adf_lags(100, Some(0)), 1);
+        assert_eq!(adf_lags(100, Some(0)), 0);
         assert_eq!(kpss_lags(100, Some(0)), 1);
         // Degenerate ranges do not underflow.
-        assert_eq!(adf_lags(0, None), 1);
+        assert_eq!(adf_lags(0, None), 0);
         assert_eq!(kpss_lags(0, None), 1);
     }
 
     #[test]
-    fn work_grows_with_the_lags_asked_for() {
+    fn adf_work_is_cubic_in_the_lags() {
         let n = 50_000;
-        let few = stationarity_work(n, TestType::Adf, Some(10));
-        let many = stationarity_work(n, TestType::Adf, Some(1_000));
-        assert!(many > 50 * few, "{few} vs {many}");
-        assert_eq!(
-            stationarity_work(n, TestType::Adf, Some(1_000)),
-            n * (ADF_PASSES_PER_LAG * 1_000 + FIXED_PASSES)
-        );
+        let ten = stationarity_work(n, TestType::Adf, Some(10));
+        let hundred = stationarity_work(n, TestType::Adf, Some(100));
+        // ~1,000 times for 10 times the lags, less the lower-order terms.
+        assert!(hundred > 250 * ten, "{ten} vs {hundred}");
+        assert!(hundred < 1_000 * ten, "{ten} vs {hundred}");
         assert_eq!(
             stationarity_work(n, TestType::Kpss, Some(1_000)),
-            n * (1_000 + FIXED_PASSES)
+            n * (1_000 + 4)
         );
     }
 
@@ -428,24 +453,36 @@ mod tests {
         let n = 20_000;
         assert!(
             stationarity_work(n, TestType::Adf, Some(100))
-                > 3 * stationarity_work(n, TestType::Kpss, Some(100))
+                > 100 * stationarity_work(n, TestType::Kpss, Some(100))
         );
     }
 
     #[test]
-    fn combined_with_default_lags_stays_inline_up_to_50_000_samples() {
-        // The boundary before the work counted lags: 50,000 samples, whatever the test did.
+    fn combined_with_default_lags_stays_inline_up_to_4_097_samples() {
         let work = |n| stationarity_work(n, TestType::Combined, None);
-        assert!(work(50_000) <= LIMITS.inline_max, "{}", work(50_000));
-        assert!(work(50_001) > LIMITS.inline_max, "{}", work(50_001));
+        assert!(work(4_097) <= LIMITS.inline_max, "{}", work(4_097));
+        assert!(work(4_098) > LIMITS.inline_max, "{}", work(4_098));
     }
 
     #[test]
-    fn a_lags_request_that_used_to_run_inline_now_goes_to_the_pool() {
-        // 50,000 samples was inline whatever LAGS said; ADF at LAGS 1000 is ~170 ms there.
+    fn combined_with_default_lags_runs_where_the_client_cannot_block_up_to_50_000_samples() {
+        let work = |n| stationarity_work(n, TestType::Combined, None);
+        assert!(work(50_000) <= LIMITS.unblockable_max, "{}", work(50_000));
+        assert!(work(60_000) > LIMITS.unblockable_max, "{}", work(60_000));
+    }
+
+    #[test]
+    fn many_lags_over_a_large_range_are_refused_wherever_they_run() {
+        // Hours of ADF search in anofox-forecast 0.23.
         let work = stationarity_work(50_000, TestType::Adf, Some(1_000));
-        assert!(work > LIMITS.inline_max);
-        assert!(work <= LIMITS.unblockable_max);
+        assert!(check_max_work(work).is_err());
+        // Seconds: allowed, on the lane.
+        let work = stationarity_work(50_000, TestType::Adf, Some(100));
+        assert!(work > LIMITS.unblockable_max);
+        assert!(check_max_work(work).is_ok());
+        // The default lags keep working up to a few hundred thousand samples.
+        assert!(check_max_work(stationarity_work(400_000, TestType::Combined, None)).is_ok());
+        assert!(check_max_work(stationarity_work(1_000_000, TestType::Combined, None)).is_err());
     }
 
     #[test]
