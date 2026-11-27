@@ -1,11 +1,12 @@
 #[cfg(test)]
 mod test_data;
 
+use crate::analysis::forecasting::imputation::interpolate_series;
 use crate::analysis::math::is_constant;
-use crate::analysis::seasonality::mstl::Mstl;
-use crate::analysis::seasonality::stl::Stl;
 use crate::analysis::{INSUFFICIENT_DATA_ERROR, TimeSeriesAnalysisError, TimeSeriesAnalysisResult};
-pub use periodogram::Detector as PeriodogramDetector;
+use crate::common::Sample;
+use anofox_forecast::detection::{PeriodDetectionConfig, detect_periods};
+use anofox_forecast::seasonality::{MSTL, STL};
 
 #[derive(Clone, Debug)]
 pub enum Seasonality {
@@ -13,22 +14,26 @@ pub enum Seasonality {
     Periods(Vec<usize>),
 }
 
-/// Maximum number of seasonal periods accepted by `SEASONALITY`.
+/// Maximum number of seasonal periods accepted by `SEASONALITY`, and the most `Auto` uses.
 pub const MAX_SEASONALITY_PERIODS: usize = 4;
 
-/// Smallest meaningful seasonal period: a period of 0 or 1 has no cycle to remove.
-pub const MIN_SEASONALITY_PERIOD: usize = 2;
-
 impl Seasonality {
-    /// The periods to decompose `values` with: the given ones, or those detected in `values`
-    /// for `Auto`. Not validated; see [`MIN_SEASONAL_PERIOD`].
+    /// The periods to decompose `values` with: the given ones, or for `Auto` the (at most
+    /// [`MAX_SEASONALITY_PERIODS`]) strongest detected in `values`. Not validated; see
+    /// [`validate_periods`].
     pub fn resolve(&self, values: &[f64]) -> Vec<usize> {
         match self {
             Seasonality::Periods(periods) => periods.clone(),
-            Seasonality::Auto => detect_periods(values, &PeriodDetectionConfig::default())
-                .iter()
-                .map(|p| p.period)
-                .collect(),
+            Seasonality::Auto => {
+                let config = PeriodDetectionConfig {
+                    max_periods: MAX_SEASONALITY_PERIODS,
+                    ..Default::default()
+                };
+                detect_periods(values, &config)
+                    .iter()
+                    .map(|p| p.period)
+                    .collect()
+            }
         }
     }
 }
@@ -50,8 +55,9 @@ pub fn dominant_period(values: &[f64]) -> Option<usize> {
     detect_periods(values, &config).first().map(|p| p.period)
 }
 
-/// Smallest seasonal period STL/MSTL can decompose: a season needs at least two positions.
-/// Period 0 panics inside the decomposition (a division by zero).
+/// Smallest seasonal period STL/MSTL can decompose: a season needs at least two positions, and
+/// a period of 0 or 1 has no cycle to remove. Period 0 panics inside the decomposition (a
+/// division by zero).
 pub const MIN_SEASONAL_PERIOD: usize = 2;
 
 /// `values` with non-finite entries linearly interpolated (edges take the nearest value).
@@ -86,15 +92,24 @@ pub fn seasonally_adjust(
     input: &[f64],
     seasonality: &Seasonality,
 ) -> TimeSeriesAnalysisResult<Vec<f64>> {
-    let mut periods = match seasonality {
-        Seasonality::Periods(periods) => periods.clone(),
-        Seasonality::Auto => {
-            // use periodogram to detect periods; `detect` already caps the list at
-            // MAX_SEASONALITY_PERIODS, strongest first
-            let detector = PeriodogramDetector::default();
-            detector.detect(ts).iter().map(|&x| x as usize).collect()
-        }
+    let filled;
+    let finite = if input.iter().all(|v| v.is_finite()) {
+        input
+    } else {
+        filled = fill_missing(input);
+        filled.as_slice()
     };
+    // Both decompositions scale linearly, so this only keeps their arithmetic (and period
+    // detection's) inside the f64 range; the remainder comes back in the units of the series.
+    let scale = overflow_safe_scale(finite);
+    let scaled;
+    let ts = if scale == 1.0 {
+        finite
+    } else {
+        scaled = finite.iter().map(|x| x * scale).collect::<Vec<_>>();
+        scaled.as_slice()
+    };
+    let mut periods = seasonality.resolve(ts);
 
     if periods.is_empty() {
         return Ok(input.to_vec());
@@ -106,36 +121,36 @@ pub fn seasonally_adjust(
     // Nothing to remove, and decomposing would only leave rounding noise that
     // detectors then read as signal.
     if is_constant(ts) {
-        return Ok(ts.to_vec());
+        return Ok(input.to_vec());
     }
 
-    // Both decompositions scale linearly, so this only keeps their arithmetic inside the f64
-    // range; the remainder comes back in the units of the series.
-    let scale = overflow_safe_scale(ts);
-    if scale == 1.0 {
-        return decompose(ts, periods);
+    let mut remainder = decompose(ts, periods)?;
+    if scale != 1.0 {
+        remainder.iter_mut().for_each(|x| *x /= scale);
     }
-    let scaled: Vec<f64> = ts.iter().map(|x| x * scale).collect();
-    let mut remainder = decompose(&scaled, periods)?;
-    remainder.iter_mut().for_each(|x| *x /= scale);
-    Ok(remainder)
+    Ok(restore_missing(input, remainder))
 }
 
 fn decompose(ts: &[f64], periods: Vec<usize>) -> TimeSeriesAnalysisResult<Vec<f64>> {
     if periods.len() == 1 {
-        Stl::new(periods[0])
+        STL::new(periods[0])
             .robust()
             .decompose(ts)
-            .map(|res| restore_missing(input, res.remainder))
+            .map(|res| res.remainder)
             .ok_or_else(|| {
                 TimeSeriesAnalysisError::DecompositionError("STL decomposition failed".to_string())
             })
     } else {
-        Mstl::new(periods)
+        // MSTL alternates between fitting the trend and each seasonal component; its
+        // default of 2 outer iterations often hasn't converged by the time it stops,
+        // which can leave point-anomalies partially absorbed into trend/seasonal
+        // rather than showing up in the remainder. A few extra iterations noticeably
+        // stabilizes convergence at negligible extra cost.
+        MSTL::new(periods)
             .robust()
             .with_iterations(5)
             .decompose(ts)
-            .map(|res| restore_missing(input, res.remainder))
+            .map(|res| res.remainder)
             .ok_or_else(|| {
                 TimeSeriesAnalysisError::DecompositionError("MSTL decomposition failed".to_string())
             })
@@ -156,16 +171,16 @@ fn overflow_safe_scale(data: &[f64]) -> f64 {
 }
 
 /// Checks every period against a series of `n` samples before any arithmetic or allocation
-/// depends on it. A period must be at least [`MIN_SEASONALITY_PERIOD`] and the series must
+/// depends on it. A period must be at least [`MIN_SEASONAL_PERIOD`] and the series must
 /// hold at least two full cycles of it. `2 * period` saturates at `usize::MAX`, so an
 /// oversized period reports `required: usize::MAX` instead of wrapping.
 pub fn validate_periods(periods: &[usize], n: usize) -> TimeSeriesAnalysisResult<()> {
     for &period in periods {
-        if period < MIN_SEASONALITY_PERIOD {
+        if period < MIN_SEASONAL_PERIOD {
             return Err(TimeSeriesAnalysisError::InvalidParameter {
                 name: "period".to_string(),
                 message: format!(
-                    "seasonal periods must be at least {MIN_SEASONALITY_PERIOD}, got {period}"
+                    "seasonal periods must be at least {MIN_SEASONAL_PERIOD}, got {period}"
                 ),
             });
         }
@@ -384,6 +399,42 @@ mod tests {
         assert_eq!(result, data);
     }
 
+    #[test]
+    fn seasonally_adjust_rejects_degenerate_periods() {
+        let data: Vec<f64> = (0..100).map(|i| (i % 7) as f64).collect();
+        // Period 0 would divide by zero inside STL.
+        for period in [0, 1] {
+            let err = seasonally_adjust(&data, &Seasonality::Periods(vec![period])).unwrap_err();
+            assert!(
+                matches!(err, TimeSeriesAnalysisError::InvalidParameter { ref name, .. } if name == "period"),
+                "{err:?}"
+            );
+        }
+        // 2 * usize::MAX wraps to a small number; it must still count as insufficient data.
+        let err = seasonally_adjust(&data, &Seasonality::Periods(vec![usize::MAX])).unwrap_err();
+        assert_insufficient_data(&err, usize::MAX, 100);
+    }
+
+    #[test]
+    fn seasonally_adjust_keeps_missing_values_local() {
+        let mut data: Vec<f64> = (0..240)
+            .map(|i| 10.0 + (i as f64 * std::f64::consts::TAU / 24.0).sin())
+            .collect();
+        data[50] = f64::NAN;
+        data[130] = f64::INFINITY;
+        let remainder = seasonally_adjust(&data, &Seasonality::Periods(vec![24])).unwrap();
+        for (i, r) in remainder.iter().enumerate() {
+            if i == 50 || i == 130 {
+                assert!(r.is_nan(), "position {i} should stay missing");
+            } else {
+                assert!(
+                    r.is_finite(),
+                    "position {i} should have a remainder, got {r}"
+                );
+            }
+        }
+    }
+
     // ── period validation ────────────────────────────────────────────────────
 
     #[test]
@@ -423,41 +474,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn seasonally_adjust_rejects_degenerate_periods() {
-        let data: Vec<f64> = (0..100).map(|i| (i % 7) as f64).collect();
-        // Period 0 would divide by zero inside STL.
-        for period in [0, 1] {
-            let err = seasonally_adjust(&data, &Seasonality::Periods(vec![period])).unwrap_err();
-            assert!(
-                matches!(err, TimeSeriesAnalysisError::InvalidInput(_)),
-                "{err:?}"
-            );
-        }
-        // 2 * usize::MAX wraps to a small number; it must still count as insufficient data.
-        let err = seasonally_adjust(&data, &Seasonality::Periods(vec![usize::MAX])).unwrap_err();
-        assert_insufficient_data(&err, usize::MAX, 100);
-    }
-
-    #[test]
-    fn seasonally_adjust_keeps_missing_values_local() {
-        let mut data: Vec<f64> = (0..240)
-            .map(|i| 10.0 + (i as f64 * std::f64::consts::TAU / 24.0).sin())
-            .collect();
-        data[50] = f64::NAN;
-        data[130] = f64::INFINITY;
-        let remainder = seasonally_adjust(&data, &Seasonality::Periods(vec![24])).unwrap();
-        for (i, r) in remainder.iter().enumerate() {
-            if i == 50 || i == 130 {
-                assert!(r.is_nan(), "position {i} should stay missing");
-            } else {
-                assert!(
-                    r.is_finite(),
-                    "position {i} should have a remainder, got {r}"
-                );
-            }
-        }
     }
 }

@@ -75,6 +75,18 @@ pub const OUTLIERS_MAX_SAMPLES_MIN: i64 = 1_000;
 pub const OUTLIERS_MAX_SAMPLES_MAX: i64 = i64::MAX;
 pub const OUTLIERS_MAX_SAMPLES_DEFAULT: i64 = 1_000_000;
 
+/// Bounds for `ts-forecast-max-horizon`. The ceiling is a hard cap on what an operator can
+/// raise the limit to: every forecast allocates point, lower and upper vectors of `horizon`
+/// doubles per model, off the main thread and after the `deny-oom` check has already passed.
+pub const FORECAST_MAX_HORIZON_MIN: i64 = 1;
+pub const FORECAST_MAX_HORIZON_MAX: i64 = 1_000_000;
+pub const FORECAST_MAX_HORIZON_DEFAULT: i64 = 10_000;
+
+/// Bounds for `ts-analysis-timeout` (milliseconds; 0 = no deadline).
+pub const ANALYSIS_TIMEOUT_MIN_MS: i64 = 0;
+pub const ANALYSIS_TIMEOUT_MAX_MS: i64 = 3_600_000; // 1 hour
+pub const ANALYSIS_TIMEOUT_DEFAULT_MS: u64 = 60_000;
+
 pub const CLUSTER_MAP_EXPIRATION_MS_DEFAULT: u64 = 750; // default: 0.75 seconds
 pub(crate) const CLUSTER_MAP_EXPIRATION_MIN_MS: i64 = 0; // min: 0 (no cache)
 pub(crate) const CLUSTER_MAP_EXPIRATION_MAX_MS: i64 = 3_600_000; // max: 1 hour
@@ -1341,6 +1353,8 @@ mod tests {
         ("ts-fanout-command-timeout", "5000"),
         ("ts-cluster-map-expiration-ms", "750"),
         ("ts-outliers-max-samples", "1000000"),
+        ("ts-forecast-max-horizon", "10000"),
+        ("ts-analysis-timeout", "60000"),
         ("ts-index-persist", "yes"),
         ("debug-mode", "no"),
     ];

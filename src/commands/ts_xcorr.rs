@@ -6,7 +6,7 @@ use crate::common::replies::{
     reply_with_str,
 };
 use crate::error_consts;
-use crate::join::{JoinOptions, JoinResultType, process_join};
+use crate::join::{JoinInputs, JoinOptions, JoinResultType};
 use crate::series::get_timeseries;
 use anofox_forecast::simd;
 use itertools::EitherOrBoth;
@@ -105,10 +105,11 @@ pub fn ts_xcorr_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     // Default join_type is Inner, so every element of the result is a matched
     // (Both) pair — the timestamp alignment that a Pearson CCF requires.
-    let (x, y): (Vec<f64>, Vec<f64>) = match process_join(&left_series, &right_series, &options)? {
+    let joined = JoinInputs::read(&left_series, &right_series, &options)?.join(&options);
+    let (x, y): (Vec<f64>, Vec<f64>) = match joined {
         JoinResultType::Values(values) => values
             .iter()
-            .filter_map(|jv| match jv.0 {
+            .filter_map(|jv| match jv {
                 EitherOrBoth::Both(l, r) => Some((l.value, r.value)),
                 _ => None,
             })

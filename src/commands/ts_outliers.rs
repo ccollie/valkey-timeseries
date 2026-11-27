@@ -4,10 +4,10 @@ use crate::analysis::outliers::{
     MethodInfo, RCF_DEFAULT_NUM_TREES, RCF_DEFAULT_SAMPLE_SIZE, RCF_MIN_SAMPLE_SIZE, RCFOptions,
     RCFThreshold, SmoothedZScoreOptions, detect_anomalies,
 };
-use crate::analysis::seasonality::{
-    MAX_SEASONALITY_PERIODS, MIN_SEASONAL_PERIOD, MIN_SEASONALITY_PERIOD, Seasonality,
+use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, MIN_SEASONAL_PERIOD, Seasonality};
+use crate::commands::analysis_runner::{
+    WorkLimits, reserve_analysis_slot, run_reserved_on_analysis_lane,
 };
-use crate::commands::analysis_runner::{reserve_analysis_slot, run_reserved_on_analysis_lane};
 use crate::commands::outliers_cost::{INLINE_COST_BUDGET_MICROS, estimated_cost_micros};
 use crate::commands::{
     CommandArgIterator, CommandArgToken, parse_command_arg_token, parse_timestamp_range,
@@ -206,6 +206,11 @@ fn process_request(
     let (lane_slot, snapshot) = match read {
         Read::OnLane(slot, snapshot) => (slot, snapshot),
         Read::Inline(samples) => {
+            // A client that cannot be blocked (MULTI, Lua, RM_Call) is answered inline, which
+            // nothing can cancel, so a range too large for that is refused instead.
+            if is_blocking_denied(ctx) {
+                unblockable_limits(options.method()).check_unblockable(samples.len())?;
+            }
             // Detection leaves NaN and infinities out, so the shingle must fit the finite samples.
             validate_rcf_shingle_size(&options, finite_sample_count(&samples))?;
             let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
@@ -277,6 +282,19 @@ fn cannot_read(err: impl std::fmt::Display) -> ValkeyError {
     ))
 }
 
+/// The most samples a method takes where the client cannot be blocked, which is about 1 s of
+/// detection (release build): the statistical methods are linear and cheap (~20 µs a sample at
+/// the worst, IQR/MAD sorting); Random Cut Forest is ~90–150 µs a sample; ESD is quadratic
+/// (~0.8 s at 6k samples, ~9 s at 20k). Elsewhere the cost model in `outliers_cost` decides
+/// between inline and the lane, so only `unblockable_max` applies.
+fn unblockable_limits(method: AnomalyMethod) -> WorkLimits {
+    match method {
+        AnomalyMethod::Esd => WorkLimits::background_only(6_000, "samples"),
+        AnomalyMethod::RandomCutForest => WorkLimits::background_only(10_000, "samples"),
+        _ => WorkLimits::background_only(1_000_000, "samples"),
+    }
+}
+
 /// Whether a range the lane has no room for is cheap enough to run inline. Bounded, because a
 /// busy lane sees this repeatedly and most of those requests end in a refusal anyway: a range
 /// the scan cannot settle in budget is refused like any other.
@@ -337,14 +355,9 @@ fn parse_seasonality(args: &mut CommandArgIterator) -> ValkeyResult<Seasonality>
     if periods.is_empty() || periods.len() > MAX_SEASONALITY_PERIODS {
         return Err(ValkeyError::Str("TSDB: invalid SEASONALITY periods"));
     }
-    if periods.iter().any(|&p| p < MIN_SEASONALITY_PERIOD) {
-        return Err(ValkeyError::Str(
-            "TSDB: SEASONALITY periods must be integers >= 2",
-        ));
-    }
     if periods.iter().any(|&p| p < MIN_SEASONAL_PERIOD) {
         return Err(ValkeyError::Str(
-            "TSDB: SEASONALITY periods must be at least 2",
+            "TSDB: SEASONALITY periods must be integers >= 2",
         ));
     }
     // periods should be unique and sorted

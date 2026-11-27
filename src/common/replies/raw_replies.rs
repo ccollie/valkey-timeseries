@@ -41,8 +41,8 @@ impl IntoRawCtx for &Context {
     }
 }
 
-pub fn reply_with_str(ctx: &Context, s: &str) -> Status {
-    reply_with_simple_str(ctx.ctx, s)
+pub fn reply_with_str<C: IntoRawCtx>(ctx: C, s: &str) -> Status {
+    reply_with_simple_str(ctx.into_raw(), s)
 }
 
 /// Reply with a borrowed byte slice, without copying into a [`ValkeyValue`].

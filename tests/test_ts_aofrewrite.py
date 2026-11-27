@@ -553,6 +553,7 @@ class TestTimeseriesAofRewrite(ValkeyTimeSeriesTestCaseBase):
         assert client.execute_command('TS.QUERYINDEX', 'a=b') == [b'valid']
         client.delete('legacy')
         assert client.execute_command('TS.QUERYINDEX', 'a=b') == [b'valid']
+
     def test_sanitize_relative_bounds_replay_resolved_from_aof(self):
         """TS.SANITIZE is appended to the AOF with its range resolved.
 

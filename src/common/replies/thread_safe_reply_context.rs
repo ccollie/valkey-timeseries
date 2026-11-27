@@ -5,13 +5,14 @@ use crate::common::threads::GilToken;
 use crate::error_consts;
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::os::raw::{c_int, c_longlong};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use valkey_module::logging::ValkeyLogLevel;
 use valkey_module::{Context, ValkeyError, ValkeyResult, ValkeyValue, raw};
 
 /// The disconnect flag of every watched blocked client ([`DisconnectWatch`]), by its handle.
@@ -264,11 +265,13 @@ pub(crate) fn block_client(ctx: &Context) -> Option<BlockedClient> {
 /// the handle and must let it drop as usual; its own reply is then discarded by the server.
 ///
 /// The deadline starts now, so time spent queued behind other jobs counts against it.
+///
+/// `None` when the server refuses to block the client, as for [`block_client`].
 pub(crate) fn block_client_with_timeout(
     ctx: &Context,
     timeout_ms: u64,
     error: &'static str,
-) -> BlockedClient {
+) -> Option<BlockedClient> {
     if timeout_ms == 0 {
         return block_client(ctx);
     }
@@ -281,6 +284,9 @@ pub(crate) fn block_client_with_timeout(
             timeout_ms as c_longlong,
         )
     };
+    if blocked_client.is_null() {
+        return None;
+    }
     let timed_out = Arc::new(AtomicBool::new(false));
     // Timeouts are delivered on the main thread after this command handler returns, so
     // the watcher is always registered before the callback can look for it.
@@ -293,12 +299,13 @@ pub(crate) fn block_client_with_timeout(
             },
         );
     }
-    BlockedClient {
+    Some(BlockedClient {
         inner: blocked_client,
         timed_out: Some(timed_out),
         answered: false,
+        resp3: is_resp3_client(ctx),
         disconnect: DisconnectWatch::new(blocked_client),
-    }
+    })
 }
 
 pub struct ThreadSafeReplyContext {
@@ -389,6 +396,11 @@ impl ThreadSafeReplyContext {
             self.answered.store(true, Ordering::Relaxed);
         }
         reply(self.ctx, r)
+    }
+
+    /// See [`BlockedClient::is_timed_out`].
+    pub fn is_timed_out(&self) -> bool {
+        self.blocked_client.is_timed_out()
     }
 
     /// A context to write the reply through, usable only while `self` lives (dropping `self`

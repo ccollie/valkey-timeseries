@@ -1,5 +1,5 @@
 use crate::analysis::forecasting::stats::{SeriesStats, calculate_stats};
-use crate::commands::command_parser::reject_extra_args;
+use crate::commands::command_parser::{read_series_range, reject_extra_args};
 use crate::commands::parse_timestamp_range;
 use crate::common::replies::statistic_value;
 use crate::series::get_timeseries;
@@ -82,7 +82,7 @@ pub fn ts_stats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         (series.first_timestamp, series.last_timestamp())
     };
 
-    let samples = series.get_range(start_ts, end_ts);
+    let samples = read_series_range(&series, start_ts, end_ts)?;
     let values = samples
         .iter()
         .filter_map(|s| {

@@ -1,6 +1,6 @@
 use crate::analysis::forecasting::infer_frequency_from_samples;
 use crate::commands::command_parser::{
-    parse_duration_arg, parse_store_clause, parse_timestamp_range,
+    parse_duration_arg, parse_store_clause, parse_timestamp_range, read_series_range,
 };
 use crate::commands::store_target::{StoreTarget, report_store_key_positions};
 use crate::commands::{CommandArgIterator, parse_timestamp, parse_value_arg};
@@ -88,7 +88,7 @@ pub fn ts_fillgaps_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let (start_ts, end_ts) = date_range.get_series_range(&series, None, false);
 
     // Get existing samples in the range
-    let existing_samples = series.get_range(start_ts, end_ts);
+    let existing_samples = read_series_range(&series, start_ts, end_ts)?;
 
     let mut frequency: Option<Duration> = None;
     let mut align_timestamp: Option<Timestamp> = None;

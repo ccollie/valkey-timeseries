@@ -55,6 +55,35 @@ class TestTimeSeriesCommand(ValkeyTimeSeriesTestCaseBase):
         "TS.CREATERULE":  (-6, 1,  2, 1, [b"write", b"denyoom", b"module"]),
         "TS.DELETERULE":   (3, 1,  2, 1, [b"write", b"denyoom", b"module"]),
         "TS.OUTLIERS":    (-4, 1,  1, 1, [b"readonly", b"module"]),
+        # Analysis/forecasting commands. Those accepting a STORE clause declare a second,
+        # keyword-based key spec for the destination series, which the server reports as
+        # `movablekeys`; their legacy key range still covers only the source key at
+        # position 1. TS.SANITIZE writes the sanitized samples back to the source series,
+        # so its source key spec is RW rather than RO.
+        "TS.XCORR":          (-6, 1, 2, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.BACKTEST":       (-8, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.DECOMPOSE":      (-4, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.PERIODS":        (-4, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.AUTOCORRELATION":(-5, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.STATS":          (-2, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.FEATURES":       (-4, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.STATIONARITY":   (-4, 1, 1, 1, [b"readonly", b"denyoom", b"module"]),
+        "TS.TREND":          (-4, 1, 1, 1, [b"write", b"denyoom", b"module", b"movablekeys"]),
+        "TS.FORECAST":       (-8, 1, 1, 1, [b"write", b"denyoom", b"module", b"movablekeys"]),
+        "TS.AUTOFORECAST":   (-5, 1, 1, 1, [b"write", b"denyoom", b"module", b"movablekeys"]),
+        "TS.FILLGAPS":       (-4, 1, 1, 1, [b"write", b"denyoom", b"module", b"movablekeys"]),
+        "TS.SANITIZE":       (-4, 1, 1, 1, [b"write", b"denyoom", b"module", b"movablekeys"]),
+    }
+
+    # Commands whose optional STORE clause names a destination series, and the argument
+    # prefix needed to reach that clause. COMMAND GETKEYS must report the destination in
+    # addition to the source key so the server can route and ACL-check it.
+    STORE_COMMANDS = {
+        "TS.FILLGAPS": ["src", "0", "100"],
+        "TS.SANITIZE": ["src", "0", "100"],
+        "TS.TREND": ["src", "0", "100"],
+        "TS.FORECAST": ["src", "0", "100", "MODELS", "AutoARIMA", "HORIZON", "5"],
+        "TS.AUTOFORECAST": ["src", "0", "100", "HORIZON", "5"],
     }
 
     def command_info(self, command):
