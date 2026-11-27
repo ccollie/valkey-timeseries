@@ -164,9 +164,24 @@ they do not block the server's main thread; requests beyond the worker count wai
 of up to 256, and a request that finds it full is refused at once with
 `TSDB: analysis: too many queued jobs (limit 256)`.
 The exception is a call that cannot block — inside `MULTI`/`EXEC`, a Lua script, or a module's
-`RM_Call` — which runs inline on the main thread, where no deadline applies. There the range is
-held to 10,000 samples, whichever families are enabled; a larger request fails with
-`TSDB: range too large to run inside MULTI, a script or a module call: …; run the command outside of it`.
+`RM_Call` — which runs inline on the main thread, where no deadline applies. There the search
+is held to about 1 s of estimated work: without a seasonal period, 250 µs a sample with ARIMA
+among the families (4,000 samples) and 50 µs without it (20,000); a seasonal period adds 20 µs a
+sample per period unit up to 24 and 100 µs past it (so `MODELS ETS` at period 44 allows about
+220 samples); `SEASONALITY AUTO` is detected first, so the estimate uses the
+period found. A larger request fails with
+`TSDB: range too large to run inside MULTI, a script or a module call: … µs (estimated) exceeds
+the limit of 1000000; run the command outside of it`. Seasonal ARIMA (ARIMA enabled, as it is
+by default, with a seasonal period given or detected) is refused there at any size, since its
+search can take minutes on a few hundred samples:
+`TSDB: seasonal ARIMA cannot run inside MULTI, a script or a module call, …`; run the command
+outside of it, or leave ARIMA out of `MODELS`.
+
+On the lane, seasonal ARIMA is the expensive candidate too: anofox-forecast cross-validates
+every family over expanding windows stepped by `HORIZON`, rerunning ARIMA's stepwise search in
+each, which took from about 2 s to 3 minutes on 250–1,000 samples depending on the period. A
+`TIMEOUT` abandons the reply, not the search, so such a request keeps its worker busy until it
+ends.
 </details>
 
 <details open>

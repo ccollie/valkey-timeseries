@@ -96,17 +96,18 @@ FOURIER_ENTROPY_MAX = 20_000
 # `(argv, samples in "s", samples in "t")`. TS.PERIODS (1M) and the cheap TS.OUTLIERS methods
 # (1M) are left out: building a series that large costs more than the case is worth, and they
 # share the runner path the others exercise. TS.STATIONARITY is reached through `LAGS`, which
-# its work counts (four passes per ADF lag): 250,001 samples at 1,000 lags is 1.001G > 1G.
+# its work counts (cubic for ADF): 3,235 samples at 100 lags is just past 700M operations.
+# TS.AUTOFORECAST's is estimated microseconds, 50 a sample for ETS alone: 20,001 is past 1 s.
 OVERSIZED = [
     (["TS.TREND", "s", "-", "+"], 40_001, 0),
     (["TS.DECOMPOSE", "s", "-", "+", "SEASONALITY", 24], 100_001, 0),
-    (["TS.STATIONARITY", "s", "-", "+", "TEST", "adf", "LAGS", 1000], 250_001, 0),
+    (["TS.STATIONARITY", "s", "-", "+", "TEST", "adf", "LAGS", 100], 3_235, 0),
     (["TS.AUTOCORRELATION", "s", "-", "+", 1000, "PARTIAL"], 100_001, 0),
     (["TS.XCORR", "s", "t", "-", "+", 1000], 100_001, 100_001),
     (["TS.FEATURES", "s", "-", "+", "FEATURE", "pacf:1000"], 100_001, 0),
     (["TS.FEATURES", "s", "-", "+", "FEATURE", "fourier_entropy"], 10_001, 0),
     (["TS.FORECAST", "s", "-", "+", "MODELS", "SES,Naive,SMA", "HORIZON", 3], 7_000, 0),
-    (["TS.AUTOFORECAST", "s", "-", "+", "HORIZON", 3, "MODELS", "ETS"], 10_001, 0),
+    (["TS.AUTOFORECAST", "s", "-", "+", "HORIZON", 3, "MODELS", "ETS"], 20_001, 0),
     (["TS.BACKTEST", "s", "-", "+", "MODELS", "Naive", "HORIZON", 5, "N_FOLDS", 12], 5_001, 0),
     (["TS.OUTLIERS", "s", "-", "+", "METHOD", "esd"], 6_001, 0),
     (["TS.OUTLIERS", "s", "-", "+", "METHOD", "rcf"], 10_001, 0),
@@ -165,6 +166,27 @@ class TestOversizedWhereBlockingIsDenied(ValkeyTimeSeriesTestCaseBase):
             )
         assert "40001 samples exceeds the limit of 40000" in str(refused.value)
         assert "outside of it" in str(refused.value)
+
+    @pytest.mark.parametrize("seasonality", ["12", "AUTO"])
+    def test_seasonal_arima_is_refused_at_any_size(self, seasonality):
+        # Minutes on a few hundred samples in anofox-forecast 0.23. AUTO is resolved before
+        # the check, so a detected period counts like a given one.
+        self.make_sized("s", 300)
+        script = "return redis.call(unpack(ARGV))"
+        argv = ["TS.AUTOFORECAST", "s", "-", "+", "HORIZON", 3, "SEASONALITY", seasonality]
+        with pytest.raises(ResponseError, match="seasonal ARIMA cannot run inside MULTI"):
+            self.client.execute_command("EVAL", script, 0, *argv)
+        # Without ARIMA the same seasonal search is cheap enough to run inline.
+        assert self.client.execute_command("EVAL", script, 0, *argv, "MODELS", "ETS,THETA")
+
+    def test_stationarity_work_past_the_cap_is_refused_wherever_it_runs(self):
+        # `TEST adf LAGS 1000` over 50,000 samples would take hours on the lane.
+        self.make_sized("s", 50_000)
+        argv = ["TS.STATIONARITY", "s", "-", "+", "TEST", "adf", "LAGS", 1000]
+        with pytest.raises(ResponseError, match="stationarity test too large"):
+            self.client.execute_command(*argv)
+        with pytest.raises(ResponseError, match="narrow the range or lower LAGS"):
+            self.client.execute_command("EVAL", "return redis.call(unpack(ARGV))", 0, *argv)
 
     def test_a_range_exactly_at_the_limit_still_runs_inline(self):
         # 100,000 samples x lag 1000 is exactly the 100M the features ceiling allows.

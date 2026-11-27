@@ -253,12 +253,12 @@ the command outside the transaction for anything larger.
 | `TS.TREND`          | samples                          | 40,000                               |
 | `TS.DECOMPOSE`      | samples                          | 100,000                              |
 | `TS.PERIODS`        | samples                          | 1,000,000                            |
-| `TS.STATIONARITY`   | samples × passes (4 per ADF lag, 1 per KPSS lag) | 1,000,000,000        |
+| `TS.STATIONARITY`   | operations (ADF cubic in the lags, KPSS samples × lags) | 700,000,000   |
 | `TS.AUTOCORRELATION`| samples (× (lag + 1) for `PARTIAL`/`AGGREGATED`) | 100,000,000          |
 | `TS.XCORR`          | pairs × (2 × `maxLag` + 1)       | 200,000,000                          |
 | `TS.FEATURES`       | per feature: samples; samples × lag for `pacf`; samples² for `fourier_entropy` | 100,000,000 |
 | `TS.FORECAST`       | samples × models                 | 20,000                               |
-| `TS.AUTOFORECAST`   | samples                          | 10,000                               |
+| `TS.AUTOFORECAST`   | estimated µs (250 a sample, 50 without ARIMA, more with a seasonal period) | 1,000,000; seasonal ARIMA refused |
 | `TS.BACKTEST`       | samples × models × folds         | 60,000                               |
 | `TS.OUTLIERS`       | samples                          | 1,000,000; 10,000 for `rcf`; 6,000 for `esd` |
 
