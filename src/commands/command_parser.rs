@@ -22,7 +22,8 @@ use crate::series::request_types::{
 };
 use crate::series::types::{DuplicatePolicy, ValueFilter};
 use crate::series::{
-    DestinationWriteMode, TimeSeriesOptions, TimestampRange, TimestampValue, get_timeseries,
+    DestinationWriteMode, TimeSeries, TimeSeriesOptions, TimestampRange, TimestampValue,
+    get_timeseries,
 };
 use ahash::AHashSet;
 use smallvec::SmallVec;
@@ -314,7 +315,19 @@ pub(super) fn parse_series_range_samples(
     let date_range = parse_timestamp_range(args)?;
     let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
     let (start, end) = date_range.get_series_range(&series, None, false);
-    Ok(series.get_range(start, end))
+    read_series_range(&series, start, end)
+}
+
+/// The samples of `series` in `start..=end`. A chunk the read cannot load fails the command:
+/// an empty answer would read as a window with no data.
+pub(super) fn read_series_range(
+    series: &TimeSeries,
+    start: Timestamp,
+    end: Timestamp,
+) -> ValkeyResult<Vec<Sample>> {
+    series
+        .get_range(start, end)
+        .map_err(|e| ValkeyError::String(format!("TSDB: cannot read the range: {e}")))
 }
 
 pub fn parse_retention(args: &mut CommandArgIterator) -> ValkeyResult<Duration> {

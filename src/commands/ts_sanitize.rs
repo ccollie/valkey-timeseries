@@ -2,7 +2,7 @@ use crate::analysis::forecasting::imputation::{ImputationPolicy, interpolate_ser
 use crate::analysis::seasonality::dominant_period;
 use crate::commands::command_parser::{
     CommandArgToken, parse_command_arg_token, parse_store_clause, parse_timestamp_range,
-    reject_extra_args,
+    read_series_range, reject_extra_args,
 };
 use crate::commands::store_target::{StoreTarget, report_store_key_positions};
 use crate::common::Sample;
@@ -92,7 +92,7 @@ pub fn ts_sanitize_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let (start_ts, end_ts) = date_range.get_series_range(&series, None, false);
 
     // Get existing samples in the range
-    let mut samples = series.get_range(start_ts, end_ts);
+    let mut samples = read_series_range(&series, start_ts, end_ts)?;
 
     // POLICY is optional; defaults to DROP.
     let policy = if args

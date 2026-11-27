@@ -151,6 +151,9 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
   (`crate::tests::generators`) for fixtures rather than hand-rolled loops.
 - Integration: Python pytest under `tests/` (`test_ts_*.py`, `*_cme.py` = cluster-mode variants),
   driven by `./build.sh`.
+- Analysis `TIMEOUT` tests: use `TIMEOUT 1` on slow input rather than asserting elapsed time, and
+  call `wait_for_analysis_pool_idle` (`tests/common.py`) before asserting what an abandoned job
+  did not do — never a fixed `sleep`.
 - Compatibility harness (`tests/compat/`): diffs every reply against a pinned `redis:8.12` reference
   server, RESP2 + RESP3. Excluded from a plain `./build.sh`; opt in with `RTS_COMPAT=1` or
   `./build.sh compat`. Intentional mismatches go in `divergences.yml` as XFAIL-DIVERGENT — "reference

@@ -2,7 +2,12 @@ use crate::common::context::key_for_display;
 use crate::common::logging::log_warning;
 use crate::common::threads::{ParMutRayon, request_par_threads};
 use crate::common::{Sample, Timestamp};
-use crate::series::bulk_add::{merge_prepared, merge_samples_into_series, prepare_merge};
+use crate::error::TsdbResult;
+use crate::series::bulk_add::{
+    merge_prepared, merge_samples_into_series, merge_samples_into_series_with, prepare_merge,
+};
+use crate::series::index::get_series_key_by_id;
+use crate::series::ingest_normalize::IgnoreFilter;
 use crate::series::{DuplicatePolicy, SampleAddResult, TimeSeries};
 use orx_parallel::Par;
 use smallvec::{SmallVec, smallvec};
@@ -311,7 +316,7 @@ fn add_samples_internal(input: &mut PerSeriesSamples) -> SmallVec<[(usize, Sampl
     // BLOCK errors on the duplicate), so repeats must NOT be collapsed the way the bulk merge
     // does: such a group falls back to sequential single-sample adds in input order, which
     // reproduces RTS exactly.
-    let prepared = prepare_merge(input.series, &samples, None);
+    let prepared = prepare_merge(input.series, &samples, None, IgnoreFilter::Apply);
     if prepared.batch.has_repeats {
         return add_group_sequentially(input);
     }

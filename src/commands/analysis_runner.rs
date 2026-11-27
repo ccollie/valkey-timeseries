@@ -30,7 +30,9 @@
 use crate::commands::CommandArgIterator;
 use crate::common::acl::caller_user_name;
 use crate::common::context::{get_current_db, is_blocking_denied};
-use crate::common::replies::{ReplyContext, ThreadSafeReplyContext, block_client};
+use crate::common::replies::{
+    BlockedClient, ReplyContext, ThreadSafeReplyContext, block_client, block_client_with_timeout,
+};
 use crate::common::threads::{BoundedExecutor, Capacity, ExecutorStats, Reservation, lane_workers};
 use crate::error_consts;
 use crate::fanout::FanoutContext;
@@ -73,31 +75,42 @@ pub(crate) fn analysis_jobs_in_flight() -> usize {
     stats.queued + stats.running
 }
 
-/// Reserves a place on the analysis lane, blocks the client with `block`, and queues `job`,
-/// which answers it. The place is reserved first, so a busy lane is an ordinary error reply
-/// (`TSDB: <what>: too many queued jobs (limit N)`) and no client is blocked for a job that
-/// will not run. A job that panics, or ends without replying, is answered with an error when
-/// its reply context drops; the cause goes to the server log.
+/// Reserves a place on the analysis lane. Taken before the client is blocked, so a busy lane
+/// is an ordinary error reply (`TSDB: <what>: too many queued jobs (limit N)`) and no client
+/// is blocked for a job that will not run.
+fn try_reserve_lane(what: &str) -> ValkeyResult<Reservation> {
+    ANALYSIS_EXECUTOR
+        .try_reserve()
+        .map_err(|rejected| ValkeyError::String(format!("TSDB: {what}: {rejected}")))
+}
+
+/// Blocks the client with `block` and queues `job` in `slot`, which answers it. A job that
+/// panics, or ends without replying, is answered with an error when its reply context drops;
+/// the cause goes to the server log.
 fn spawn_on_lane<J>(
     ctx: &Context,
-    what: &str,
-    block: impl FnOnce(&Context) -> BlockedClient,
+    slot: Reservation,
+    block: impl FnOnce(&Context) -> Option<BlockedClient>,
     job: J,
 ) -> ValkeyResult<()>
 where
     J: FnOnce(&ThreadSafeReplyContext) + Send + 'static,
 {
-    let slot = ANALYSIS_EXECUTOR
-        .try_reserve()
-        .map_err(|rejected| ValkeyError::String(format!("TSDB: {what}: {rejected}")))?;
-    let blocked_client = block(ctx);
-    slot.spawn(move || {
+    // Refused by the server (a client already blocked, or not a normal one): nothing has been
+    // written to it, so it gets an error now. The reservation is given back as it drops.
+    let Some(blocked_client) = block(ctx) else {
+        return Err(ValkeyError::Str(error_consts::CANNOT_BLOCK_CLIENT));
+    };
+    let queued = slot.spawn(move || {
         let thread_ctx = ThreadSafeReplyContext::with_blocked_client(blocked_client);
         if PANIC_NEXT_ANALYSIS_JOB.swap(false, Ordering::Relaxed) {
             panic!("TS._DEBUG PANIC_NEXT_ANALYSIS_JOB");
         }
         job(&thread_ctx);
     });
+    // A job the lane refused was dropped unrun, and its blocked client answered with an error
+    // as it dropped; the client is blocked, so it must not be answered here as well.
+    let _ = queued;
     Ok(())
 }
 
@@ -125,9 +138,7 @@ pub(crate) fn reserve_analysis_slot(ctx: &Context, what: &str) -> ValkeyResult<R
             "TSDB: {what} cannot run in the background inside MULTI, a script or a module call"
         )));
     }
-    ANALYSIS_EXECUTOR
-        .try_reserve()
-        .map_err(|rejected| ValkeyError::String(format!("TSDB: {what}: {rejected}")))
+    try_reserve_lane(what)
 }
 
 /// Blocks the client of `ctx` and runs `job` in a place from [`reserve_analysis_slot`].
@@ -139,23 +150,9 @@ pub(crate) fn run_reserved_on_analysis_lane<F>(
 where
     F: FnOnce(&ThreadSafeReplyContext) + Send + 'static,
 {
-    // Refused by the server (a client already blocked, or not a normal one): nothing has been
-    // written to it, so it gets an error now. The reservation is given back as it drops.
-    let Some(blocked_client) = block_client(ctx) else {
-        return Err(ValkeyError::Str(error_consts::CANNOT_BLOCK_CLIENT));
-    };
-    let queued = slot.spawn(move || {
-        let thread_ctx = ThreadSafeReplyContext::with_blocked_client(blocked_client);
-        if PANIC_NEXT_ANALYSIS_JOB.swap(false, Ordering::Relaxed) {
-            panic!("TS._DEBUG PANIC_NEXT_ANALYSIS_JOB");
-        }
-        job(&thread_ctx);
-    });
+    spawn_on_lane(ctx, slot, block_client, job)?;
 
-    // Answered later, from the analysis lane. A job the lane refused was dropped unrun, and
-    // its blocked client answered with an error as it dropped; the client is blocked, so it
-    // must not be answered here as well.
-    let _ = queued;
+    // Answered later, from the analysis lane.
     Ok(ValkeyValue::NoReply)
 }
 
@@ -240,7 +237,7 @@ where
 {
     spawn_on_lane(
         ctx,
-        "analysis",
+        try_reserve_lane("analysis")?,
         |ctx| block_client_with_timeout(ctx, timeout.resolve(), ANALYSIS_TIMEOUT_ERROR),
         move |thread_ctx| {
             if catch_unwind(AssertUnwindSafe(|| job(thread_ctx))).is_err() {
@@ -270,7 +267,7 @@ pub(super) enum AnalysisCtx<'a> {
 }
 
 impl AnalysisCtx<'_> {
-    pub fn reply_ctx(&self) -> ReplyContext {
+    pub fn reply_ctx(&self) -> ReplyContext<'_> {
         match self {
             Self::Inline(ctx) => ReplyContext::new(ctx.ctx),
             Self::Background(ctx) => ctx.get_reply_context(),

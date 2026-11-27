@@ -690,7 +690,7 @@ delivers five samples a bucket shows its outage as negative outliers:
       the lane is full such a range runs on the main thread if it is cheap enough, found by decoding up to about
       131,000 samples at no more than the ends of the range; a range that needs more than that is refused.
     * Inside `MULTI`, a Lua script or a module call the client cannot be blocked, so the detection runs inline on
-      the main thread instead, whatever its cost.
+      the main thread instead, up to the limits given above for a client that cannot be blocked.
 * **Sample limit:**
     * The config `ts-outliers-max-samples` (default 1,000,000, minimum 1,000, changeable at runtime with
       `CONFIG SET ts.ts-outliers-max-samples <n>`) limits the samples one request may analyze: the series after its

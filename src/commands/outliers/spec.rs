@@ -10,7 +10,7 @@ use crate::analysis::outliers::{
     ESD_MAX_ITERATIONS, ESDOutlierOptions, MADAnomalyOptions, RCF_DEFAULT_NUM_TREES,
     RCF_DEFAULT_SAMPLE_SIZE, RCF_MIN_SAMPLE_SIZE, RCFOptions, RCFThreshold, SmoothedZScoreOptions,
 };
-use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, MIN_SEASONALITY_PERIOD, Seasonality};
+use crate::analysis::seasonality::{MAX_SEASONALITY_PERIODS, MIN_SEASONAL_PERIOD, Seasonality};
 use crate::commands::{CommandArgIterator, CommandArgToken, parse_command_arg_token};
 use valkey_module::{NextArg, ValkeyError, ValkeyResult};
 
@@ -180,14 +180,9 @@ fn parse_seasonality(args: &mut CommandArgIterator) -> ValkeyResult<Seasonality>
     if periods.is_empty() || periods.len() > MAX_SEASONALITY_PERIODS {
         return Err(ValkeyError::Str("TSDB: invalid SEASONALITY periods"));
     }
-    if periods.iter().any(|&p| p < MIN_SEASONALITY_PERIOD) {
-        return Err(ValkeyError::Str(
-            "TSDB: SEASONALITY periods must be integers >= 2",
-        ));
-    }
     if periods.iter().any(|&p| p < MIN_SEASONAL_PERIOD) {
         return Err(ValkeyError::Str(
-            "TSDB: SEASONALITY periods must be at least 2",
+            "TSDB: SEASONALITY periods must be integers >= 2",
         ));
     }
     // periods should be unique and sorted

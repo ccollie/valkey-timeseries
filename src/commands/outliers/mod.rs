@@ -11,7 +11,10 @@ mod reply;
 mod source;
 mod spec;
 
-use crate::commands::analysis_runner::{reserve_analysis_slot, run_reserved_on_analysis_lane};
+use crate::analysis::outliers::AnomalyMethod;
+use crate::commands::analysis_runner::{
+    WorkLimits, reserve_analysis_slot, run_reserved_on_analysis_lane,
+};
 use crate::commands::command_parser::RangeOptionParser;
 use crate::commands::{parse_command_arg_token, parse_timestamp_range};
 use crate::common::context::is_blocking_denied;
@@ -212,6 +215,11 @@ fn process_request(
 
     let (lane_slot, input) = match routed {
         Routed::Inline(samples) => {
+            // A client that cannot be blocked (MULTI, Lua, RM_Call) is answered inline, which
+            // nothing can cancel, so a range too large for that is refused instead.
+            if is_blocking_denied(ctx) {
+                unblockable_limits(spec.options.method()).check_unblockable(samples.len())?;
+            }
             let result = detect_series(&samples, &spec.options)?;
             let reply_ctx = ReplyContext::new(ctx.ctx);
             reply_with_outliers(&reply_ctx, result, &samples, &spec, buckets.as_ref());
@@ -251,6 +259,19 @@ fn bucket_echo(range: &RangeOptions) -> Option<BucketEcho> {
         empty: aggregation.report_empty,
         align: aggregation.alignment.get_aligned_timestamp(start, end),
     })
+}
+
+/// The most samples a method takes where the client cannot be blocked, which is about 1 s of
+/// detection (release build): the statistical methods are linear and cheap (~20 µs a sample at
+/// the worst, IQR/MAD sorting); Random Cut Forest is ~90–150 µs a sample; ESD is quadratic
+/// (~0.8 s at 6k samples, ~9 s at 20k). Elsewhere the cost model in `cost` decides between
+/// inline and the lane, so only `unblockable_max` applies.
+fn unblockable_limits(method: AnomalyMethod) -> WorkLimits {
+    match method {
+        AnomalyMethod::Esd => WorkLimits::background_only(6_000, "samples"),
+        AnomalyMethod::RandomCutForest => WorkLimits::background_only(10_000, "samples"),
+        _ => WorkLimits::background_only(1_000_000, "samples"),
+    }
 }
 
 /// Whether a range the lane has no room for is cheap enough to run inline. Bounded, because a

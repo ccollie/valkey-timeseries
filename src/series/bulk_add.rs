@@ -18,7 +18,7 @@ use crate::common::threads::{IterIntoParRayon, request_par_threads};
 use crate::common::{Sample, Timestamp};
 use crate::error_consts;
 use crate::series::chunks::{ChunkEncoding, ChunkOps, TimeSeriesChunk};
-use crate::series::ingest_normalize::{NormalizedBatch, normalize_batch};
+use crate::series::ingest_normalize::{IgnoreFilter, NormalizedBatch, normalize_batch};
 use crate::series::{DuplicatePolicy, SampleAddResult, TimeSeries, seal_chunk};
 use orx_parallel::Par;
 use simd_json::base::{ValueAsArray, ValueAsScalar};
@@ -506,7 +506,7 @@ pub(super) fn merge_samples_into_series_with(
     if samples.is_empty() {
         return Vec::new();
     }
-    let prepared = prepare_merge(series, samples, policy);
+    let prepared = prepare_merge(series, samples, policy, ignore);
     merge_prepared(series, prepared)
 }
 
@@ -523,12 +523,13 @@ pub(super) fn prepare_merge(
     series: &TimeSeries,
     samples: &[Sample],
     policy: Option<DuplicatePolicy>,
+    ignore: IgnoreFilter,
 ) -> PreparedMerge {
     // The one place the duplicate policy is resolved, so that a `None` override honors the
     // series' configured policy rather than the chunk merge's KeepLast default.
     let policy = Some(series.sample_duplicates.resolve_policy(policy));
     // Apply the same retention/rounding/IGNORE normalization as single-sample add.
-    let batch = normalize_batch(series, samples, policy);
+    let batch = normalize_batch(series, samples, policy, ignore);
     PreparedMerge { batch, policy }
 }
 
@@ -723,7 +724,9 @@ fn notify_added(ctx: &Context, key: &[u8], accepted: bool, grew: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::rounding::RoundingStrategy;
     use crate::series::SPLIT_SLACK_DIVISOR;
+    use crate::series::SampleDuplicatePolicy;
     use crate::tests::generators::{DataGenerator, ValueWorkload};
     use std::time::Duration;
 
@@ -820,6 +823,7 @@ mod tests {
     fn stored(series: &TimeSeries) -> Vec<(Timestamp, u64)> {
         series
             .get_range(0, Timestamp::MAX)
+            .unwrap()
             .iter()
             .map(|x| (x.timestamp, x.value.to_bits()))
             .collect()
@@ -878,7 +882,7 @@ mod tests {
             .unwrap();
 
         assert!(results[0].is_ok());
-        assert_eq!(series.get_range(2000, 2000)[0].value, 5.2);
+        assert_eq!(series.get_range(2000, 2000).unwrap()[0].value, 5.2);
     }
 
     #[test]
@@ -890,7 +894,11 @@ mod tests {
                 .overwrite_samples(&Context::dummy(), &[s(2000, 5.2)])
                 .unwrap();
             assert!(results[0].is_ok(), "{policy:?}");
-            assert_eq!(series.get_range(2000, 2000)[0].value, 5.2, "{policy:?}");
+            assert_eq!(
+                series.get_range(2000, 2000).unwrap()[0].value,
+                5.2,
+                "{policy:?}"
+            );
             assert_eq!(series.len(), 3, "{policy:?}");
         }
     }
@@ -910,7 +918,7 @@ mod tests {
 
         assert!(matches!(results[0], SampleAddResult::TooOld));
         assert!(results[1].is_ok());
-        assert_eq!(series.get_range(100_000, 100_000)[0].value, 2.5);
+        assert_eq!(series.get_range(100_000, 100_000).unwrap()[0].value, 2.5);
     }
 
     #[test]
@@ -990,7 +998,7 @@ mod tests {
             s(10, 5.0),
             s(5, 6.0),
         ];
-        let batch = normalize_batch(&series, &samples, None);
+        let batch = normalize_batch(&series, &samples, None, IgnoreFilter::Apply);
         assert!(batch.has_repeats);
         let kept: Vec<(i64, f64)> = batch
             .to_insert
@@ -1003,15 +1011,25 @@ mod tests {
             assert!(matches!(batch.results[repeat], SampleAddResult::Duplicate));
         }
 
-        let batch = normalize_batch(&series, &[s(3, 0.0), s(1, 0.0), s(2, 0.0)], None);
+        let batch = normalize_batch(
+            &series,
+            &[s(3, 0.0), s(1, 0.0), s(2, 0.0)],
+            None,
+            IgnoreFilter::Apply,
+        );
         assert!(!batch.has_repeats);
         assert_eq!(batch.insert_index, vec![1, 2, 0]);
 
         // Sorted input takes the no-allocation path and reports repeats the same way.
-        let batch = normalize_batch(&series, &[s(1, 0.0), s(2, 0.0), s(2, 1.0)], None);
+        let batch = normalize_batch(
+            &series,
+            &[s(1, 0.0), s(2, 0.0), s(2, 1.0)],
+            None,
+            IgnoreFilter::Apply,
+        );
         assert!(batch.has_repeats);
         assert_eq!(batch.insert_index, vec![0, 1]);
-        let batch = normalize_batch(&series, &[s(1, 0.0), s(2, 0.0)], None);
+        let batch = normalize_batch(&series, &[s(1, 0.0), s(2, 0.0)], None, IgnoreFilter::Apply);
         assert!(!batch.has_repeats);
     }
 

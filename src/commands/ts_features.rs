@@ -4,6 +4,7 @@ use crate::analysis::forecasting::features::{
 use crate::commands::analysis_runner::{
     AnalysisTimeout, WorkLimits, parse_timeout, run_analysis_in_background,
 };
+use crate::commands::command_parser::read_series_range;
 use crate::commands::parse_timestamp_range;
 use crate::common::replies::{reply_with_double, reply_with_map, reply_with_null, reply_with_str};
 use crate::series::get_timeseries;
@@ -124,7 +125,7 @@ pub fn ts_features_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
 
     let (start, end) = date_range.get_series_range(&series, None, false);
-    let samples = series.get_range(start, end);
+    let samples = read_series_range(&series, start, end)?;
 
     if samples.is_empty() {
         return Err(ValkeyError::Str(
