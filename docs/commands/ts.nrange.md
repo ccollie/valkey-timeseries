@@ -110,7 +110,7 @@ series' earliest sample or begin after its latest one.
 
 The same set [TS.RANGE](./ts.range.md#supported-aggregators) supports — simple, statistical,
 counter/rate, and filtered — including this module's extensions (`countall`, `countnan`, `increase`,
-`irate`, `rate`, `countif`, `sumif`, `share`, `all`, `any`, `none`). `twa` is not supported.
+`irate`, `rate`, `grubbs`, `grubbs.pvalue`, `countif`, `sumif`, `share`, `all`, `any`, `none`). `twa` is not supported.
 
 ---
 

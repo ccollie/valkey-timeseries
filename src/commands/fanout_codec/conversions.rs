@@ -171,6 +171,8 @@ map_enum! {
         SumIf <=> SumIf,
         VarP <=> VarP,
         VarS <=> VarS,
+        Grubbs <=> Grubbs,
+        GrubbsPValue <=> GrubbsPvalue,
     }
 }
 

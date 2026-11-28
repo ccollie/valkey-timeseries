@@ -2,10 +2,10 @@
 mod tests {
     use crate::aggregators::{
         AggregationHandler, AvgAggregator, CountAggregator, CountAllAggregator, CountIfAggregator,
-        CountNanAggregator, FirstAggregator, IRateAggregator, IncreaseAggregator, LastAggregator,
-        MaxAggregator, MinAggregator, RangeAggregator, RateAggregator, ShareAggregator,
-        StdPAggregator, StdSAggregator, SumAggregator, SumIfAggregator, VarPAggregator,
-        VarSAggregator,
+        CountNanAggregator, FirstAggregator, GrubbsAggregator, GrubbsPValueAggregator,
+        IRateAggregator, IncreaseAggregator, LastAggregator, MaxAggregator, MinAggregator,
+        RangeAggregator, RateAggregator, ShareAggregator, StdPAggregator, StdSAggregator,
+        SumAggregator, SumIfAggregator, VarPAggregator, VarSAggregator,
     };
     use crate::common::binop::ComparisonOperator;
     use std::time::Duration;
@@ -249,6 +249,163 @@ mod tests {
         // Sample std dev ≈ 2.138
         let result = agg.current().unwrap();
         assert!((result - 2.138089).abs() < 0.0001);
+    }
+
+    /// Grubbs' statistic computed the textbook way, signed towards the more extreme side.
+    fn naive_grubbs(values: &[f64]) -> f64 {
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let (high, low) = (max - mean, mean - min);
+        (if high >= low { high } else { -low }) / var.sqrt()
+    }
+
+    fn grubbs_of(values: &[f64]) -> Option<f64> {
+        let mut agg = GrubbsAggregator::default();
+        for (i, &val) in values.iter().enumerate() {
+            agg.update(i as i64, val);
+        }
+        agg.current()
+    }
+
+    fn grubbs_pvalue_of(values: &[f64]) -> Option<f64> {
+        let mut agg = GrubbsPValueAggregator::default();
+        for (i, &val) in values.iter().enumerate() {
+            agg.update(i as i64, val);
+        }
+        agg.current()
+    }
+
+    #[test]
+    fn test_grubbs_aggregator() {
+        let mut agg = GrubbsAggregator::default();
+        let values = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
+        for (i, &val) in values.iter().enumerate() {
+            assert!(agg.update(i as i64, val));
+            if i >= 2 {
+                let expected = naive_grubbs(&values[..=i]);
+                let got = agg.current().unwrap();
+                assert!((got - expected).abs() < 1e-12, "{i}: {got} vs {expected}");
+            }
+        }
+        // 9 against mean 5, sample std sqrt(32/7)
+        assert!((agg.finalize() - 4.0 / (32.0f64 / 7.0).sqrt()).abs() < 1e-12);
+        assert_eq!(agg.current(), None, "finalize resets");
+    }
+
+    #[test]
+    fn test_grubbs_is_signed_by_the_extreme_side() {
+        assert!(
+            grubbs_of(&[10.0, 10.5, 9.5, 0.0]).unwrap() < 0.0,
+            "low outlier"
+        );
+        assert!(
+            grubbs_of(&[10.0, 10.5, 9.5, 20.0]).unwrap() > 0.0,
+            "high outlier"
+        );
+        // A tie reports the high side.
+        assert_eq!(grubbs_of(&[0.0, 1.0, 2.0]), Some(1.0));
+    }
+
+    #[test]
+    fn test_grubbs_ignores_sample_order() {
+        let values = [3.0, 1.5, 9.0, 2.0, 2.5, 1.0, 4.0];
+        let mut reversed = values;
+        reversed.reverse();
+        let (a, b) = (grubbs_of(&values).unwrap(), grubbs_of(&reversed).unwrap());
+        assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+    }
+
+    #[test]
+    fn test_grubbs_needs_three_samples() {
+        assert_eq!(grubbs_of(&[]), None);
+        assert_eq!(grubbs_of(&[1.0]), None);
+        assert_eq!(grubbs_of(&[1.0, 3.0]), None);
+        assert_eq!(grubbs_pvalue_of(&[1.0, 3.0]), None);
+        assert!(grubbs_of(&[1.0, 3.0, 4.0]).is_some());
+    }
+
+    #[test]
+    fn test_grubbs_flat_bucket_is_no_outlier() {
+        assert_eq!(grubbs_of(&[5.0, 5.0, 5.0]), Some(0.0));
+        assert_eq!(grubbs_pvalue_of(&[5.0, 5.0, 5.0]), Some(1.0));
+        assert_eq!(grubbs_of(&[1e300, 1e300, 1e300, 1e300]), Some(0.0));
+    }
+
+    #[test]
+    fn test_grubbs_skips_nan() {
+        let with_nan = [1.0, f64::NAN, 2.0, 3.0, f64::NAN, 10.0];
+        let mut agg = GrubbsAggregator::default();
+        let accepted: Vec<bool> = (0..).zip(with_nan).map(|(i, v)| agg.update(i, v)).collect();
+        assert_eq!(accepted, [true, false, true, true, false, true]);
+        assert_eq!(agg.current(), grubbs_of(&[1.0, 2.0, 3.0, 10.0]));
+        // NaN samples do not count towards the three.
+        assert_eq!(grubbs_of(&[1.0, f64::NAN, 2.0]), None);
+    }
+
+    #[test]
+    fn test_grubbs_with_infinity() {
+        for values in [
+            [0.0, 1.0, 2.0, f64::INFINITY],
+            [f64::NEG_INFINITY, 0.0, 1.0, 2.0],
+            [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY],
+        ] {
+            assert_eq!(grubbs_of(&values), None, "{values:?}");
+            assert_eq!(grubbs_pvalue_of(&values), None, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn test_grubbs_keeps_precision_at_large_magnitude() {
+        // The accumulation is relative to the bucket's first value; the statistic must be too.
+        let offsets = [1.0, 2.0, 3.0, 10.0];
+        let shifted: Vec<f64> = offsets.iter().map(|v| 1e12 + v).collect();
+        let (got, expected) = (grubbs_of(&shifted).unwrap(), naive_grubbs(&offsets));
+        assert!((got - expected).abs() < 1e-9, "{got} vs {expected}");
+    }
+
+    #[test]
+    fn test_grubbs_is_scale_invariant_at_extreme_magnitudes() {
+        // The squared deviations of the large scales overflow f64 and those of the small ones
+        // underflow it; the statistic must not.
+        let expected = naive_grubbs(&[0.0, 1.0, 2.0, 7.0]);
+        for scale in [1.0, 1e155, 1e-170, 1e300, 1e-300, f64::MIN_POSITIVE] {
+            let got = grubbs_of(&[0.0, scale, 2.0 * scale, 7.0 * scale]).unwrap();
+            assert!((got - expected).abs() < 1e-12, "scale {scale:e}: {got}");
+        }
+        // Spanning the whole finite range: a tie, so the high side.
+        let got = grubbs_of(&[-f64::MAX, 0.0, f64::MAX]).unwrap();
+        assert!((got - 1.0).abs() < 1e-12, "full range: {got}");
+        // Spread arriving only after a run of identical values, at an overflowing scale.
+        let got = grubbs_of(&[1e200, 1e200, -1e200, 1e200]).unwrap();
+        let naive = naive_grubbs(&[1.0, 1.0, -1.0, 1.0]);
+        assert!((got - naive).abs() < 1e-12, "{got} vs {naive}");
+    }
+
+    #[test]
+    fn test_grubbs_pvalue() {
+        // One sample off an otherwise constant bucket puts G at its ceiling (n - 1)/sqrt(n):
+        // nothing could be more extreme.
+        let p = grubbs_pvalue_of(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        assert!(p < 1e-9, "{p}");
+        // Direction does not matter: the test is two-sided.
+        let high = grubbs_pvalue_of(&[10.0, 10.5, 9.5, 10.2, 9.8, 14.0]).unwrap();
+        let low = grubbs_pvalue_of(&[10.0, 9.5, 10.5, 9.8, 10.2, 6.0]).unwrap();
+        assert!((high - low).abs() < 1e-12, "{high} vs {low}");
+        assert!(high < 0.01, "{high}");
+        // Unremarkable data is unremarkable.
+        let p = grubbs_pvalue_of(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        assert!(p > 0.5, "{p}");
+    }
+
+    #[test]
+    fn test_aggregator_stays_compact() {
+        // Every variant's state is inline only while it fits the largest one's; a bigger state is
+        // boxed (rate, irate, sumif, grubbs) rather than growing every aggregator, including each
+        // GROUPBY dense-table slot.
+        assert_eq!(size_of::<crate::aggregators::Aggregator>(), 40);
     }
 
     #[test]

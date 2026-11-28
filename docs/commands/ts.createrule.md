@@ -41,6 +41,8 @@ storage and analysis.
     - `stds` — Sample standard deviation
     - `var_p` — Population variance
     - `var_s` — Sample variance
+    - `grubbs` — Grubbs' statistic: the most extreme sample's distance from the bucket mean, in sample standard deviations
+    - `grubbs.pvalue` — Two-sided p-value of Grubbs' outlier test for the bucket
     - `rate` — `increase` per second of bucket (handles resets)
 - **bucketDuration**: The duration of each aggregation bucket (e.g., `1h`, `30m`, `5000ms`).
 - **op value**: Inline comparison condition attached directly to `aggregator` with no separator,

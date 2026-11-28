@@ -879,6 +879,8 @@ mod tests {
         AggregationType::Rate,
         AggregationType::IRate,
         AggregationType::Increase,
+        AggregationType::Grubbs,
+        AggregationType::GrubbsPValue,
     ];
 
     fn fresh_rule(agg: AggregationType, bucket: u64) -> CompactionRule {

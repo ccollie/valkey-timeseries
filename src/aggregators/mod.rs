@@ -164,6 +164,8 @@ pub enum AggregationType {
     SumIf = 20,
     VarP = 21,
     VarS = 22,
+    Grubbs = 23,
+    GrubbsPValue = 24,
 }
 
 impl AggregationType {
@@ -192,6 +194,8 @@ impl AggregationType {
             AggregationType::Rate => "rate",
             AggregationType::VarS => "var.s",
             AggregationType::VarP => "var.p",
+            AggregationType::Grubbs => "grubbs",
+            AggregationType::GrubbsPValue => "grubbs.pvalue",
         }
     }
 
@@ -263,7 +267,9 @@ impl AggregationType {
             AggregationType::All
             | AggregationType::Any
             | AggregationType::None
-            | AggregationType::Share => ReducerSupport::FallbackOnly,
+            | AggregationType::Share
+            | AggregationType::Grubbs
+            | AggregationType::GrubbsPValue => ReducerSupport::FallbackOnly,
             AggregationType::First
             | AggregationType::Last
             | AggregationType::Rate
@@ -308,6 +314,8 @@ impl TryFrom<&str> for AggregationType {
             "sumif" => AggregationType::SumIf,
             "var.s" => AggregationType::VarS,
             "var.p" => AggregationType::VarP,
+            "grubbs" => AggregationType::Grubbs,
+            "grubbs.pvalue" => AggregationType::GrubbsPValue,
         )
         .copied();
 
@@ -354,6 +362,8 @@ impl TryFrom<u8> for AggregationType {
             20 => Ok(AggregationType::SumIf),
             21 => Ok(AggregationType::VarP),
             22 => Ok(AggregationType::VarS),
+            23 => Ok(AggregationType::Grubbs),
+            24 => Ok(AggregationType::GrubbsPValue),
             _ => Err(ValkeyError::Str("TSDB: invalid AGGREGATION value")),
         }
     }
@@ -530,6 +540,8 @@ mod tests {
         assert_eq!(AggregationType::StdP.name(), "std.p");
         assert_eq!(AggregationType::VarS.name(), "var.s");
         assert_eq!(AggregationType::VarP.name(), "var.p");
+        assert_eq!(AggregationType::Grubbs.name(), "grubbs");
+        assert_eq!(AggregationType::GrubbsPValue.name(), "grubbs.pvalue");
     }
 
     #[test]
@@ -626,6 +638,14 @@ mod tests {
             AggregationType::try_from("var.p").unwrap(),
             AggregationType::VarP
         );
+        assert_eq!(
+            AggregationType::try_from("Grubbs").unwrap(),
+            AggregationType::Grubbs
+        );
+        assert_eq!(
+            AggregationType::try_from("GRUBBS.PVALUE").unwrap(),
+            AggregationType::GrubbsPValue
+        );
     }
 
     #[test]
@@ -633,7 +653,7 @@ mod tests {
         assert!(AggregationType::try_from("invalid").is_err());
     }
 
-    const ALL_AGGREGATION_TYPES: [AggregationType; 23] = [
+    const ALL_AGGREGATION_TYPES: [AggregationType; 25] = [
         AggregationType::All,
         AggregationType::Any,
         AggregationType::Avg,
@@ -657,6 +677,8 @@ mod tests {
         AggregationType::SumIf,
         AggregationType::VarP,
         AggregationType::VarS,
+        AggregationType::Grubbs,
+        AggregationType::GrubbsPValue,
     ];
 
     #[test]

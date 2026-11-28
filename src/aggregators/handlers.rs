@@ -773,6 +773,267 @@ impl RdbSerializable for StdSAggregator {
     }
 }
 
+// -- Grubbs ---------------------------------------------------------------
+
+/// The power of two at or below `x`, for a positive `x`: `x / binade(x)` is in `[1, 2)`, and
+/// dividing by it is exact. A subnormal maps to `f64::MIN_POSITIVE`, infinity to itself.
+fn binade(x: Value) -> Value {
+    match x.to_bits() & 0x7ff0_0000_0000_0000 {
+        0 => f64::MIN_POSITIVE,
+        bits => f64::from_bits(bits),
+    }
+}
+
+/// Welford mean and M2 over deviations from the first sample, held in units of `scale`, a power
+/// of two at or below the largest deviation seen so far.
+///
+/// [`AggStd`] holds them in the data's own units, where M2 of a spread above ~1e154 overflows
+/// and of one below ~1e-154 underflows, although Grubbs' statistic — a ratio — is well inside
+/// the range at either end. Scaled, every deviation is below 2 and M2 below `4n`. Rescaling
+/// multiplies by a power of two, which is exact, so on data that never came near either limit
+/// the arithmetic is the unscaled one's, scaled.
+#[derive(Copy, Clone, Default, Debug, PartialEq, GetSize)]
+struct ScaledMoments {
+    /// The first sample.
+    shift: Value,
+    /// 0 until a sample differs from `shift`.
+    scale: Value,
+    /// Running mean of `deviation / scale`.
+    mean: Value,
+    m2: Value,
+    count: usize,
+}
+
+impl ScaledMoments {
+    /// Half of `value - shift`: halving both sides first keeps it finite for any two finite
+    /// values, and is exact outside the subnormals. The constant factor cancels in the ratio.
+    fn deviation(&self, value: Value) -> Value {
+        value * 0.5 - self.shift * 0.5
+    }
+
+    fn add(&mut self, value: Value) {
+        if self.count == 0 {
+            self.shift = value;
+        }
+        let deviation = self.deviation(value);
+        let magnitude = deviation.abs();
+        if magnitude > 0.0 {
+            let scale = binade(magnitude);
+            if scale > self.scale {
+                // 0 on the first rescale, where `mean` and `m2` are still 0.
+                let ratio = self.scale / scale;
+                self.mean *= ratio;
+                self.m2 = self.m2 * ratio * ratio;
+                self.scale = scale;
+            }
+        }
+        let x = if self.scale == 0.0 {
+            0.0
+        } else {
+            deviation / self.scale
+        };
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / self.count as Value;
+        self.m2 += delta * (x - self.mean);
+    }
+
+    /// `value - mean`, in units of `scale`. Meaningful only once `scale > 0`.
+    fn offset(&self, value: Value) -> Value {
+        self.deviation(value) / self.scale - self.mean
+    }
+}
+
+impl RdbSerializable for ScaledMoments {
+    fn rdb_save(&self, rdb: *mut RedisModuleIO) {
+        raw::save_double(rdb, self.shift);
+        raw::save_double(rdb, self.scale);
+        raw::save_double(rdb, self.mean);
+        raw::save_double(rdb, self.m2);
+        rdb_save_usize(rdb, self.count);
+    }
+
+    fn rdb_load(rdb: *mut RedisModuleIO) -> ValkeyResult<Self>
+    where
+        Self: Sized,
+    {
+        Ok(Self {
+            shift: raw::load_double(rdb)?,
+            scale: raw::load_double(rdb)?,
+            mean: raw::load_double(rdb)?,
+            m2: raw::load_double(rdb)?,
+            count: rdb_load_usize(rdb)?,
+        })
+    }
+}
+
+impl Hash for ScaledMoments {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        hash_f64(self.shift, state);
+        hash_f64(self.scale, state);
+        hash_f64(self.mean, state);
+        hash_f64(self.m2, state);
+        self.count.hash(state);
+    }
+}
+
+/// What `grubbs` and `grubbs.pvalue` accumulate over a bucket: its moments and extremes. Nothing
+/// carries across buckets, and sample order does not matter.
+#[derive(Copy, Clone, Default, Debug, PartialEq, GetSize)]
+struct GrubbsState {
+    /// The finite samples.
+    moments: ScaledMoments,
+    /// The extremes of the finite samples; meaningful once `moments.count > 0`.
+    min: Value,
+    max: Value,
+    /// An infinite sample was seen: there is no finite mean to measure from.
+    infinite: bool,
+}
+
+impl GrubbsState {
+    fn add(&mut self, value: Value) -> bool {
+        if value.is_nan() {
+            return false;
+        }
+        if value.is_infinite() {
+            self.infinite = true;
+        } else {
+            if self.moments.count == 0 {
+                (self.min, self.max) = (value, value);
+            } else {
+                self.min = self.min.min(value);
+                self.max = self.max.max(value);
+            }
+            self.moments.add(value);
+        }
+        true
+    }
+
+    /// The sample count and Grubbs' statistic, `max(max - mean, mean - min) / s`, signed by
+    /// the side of the mean the more extreme sample is on (a tie counts as high). `None` below
+    /// three samples or after an infinite one; 0 when every sample is equal.
+    fn statistic(&self) -> Option<(usize, Value)> {
+        let n = self.moments.count;
+        if n < 3 || self.infinite {
+            return None;
+        }
+        if self.min == self.max {
+            return Some((n, 0.0));
+        }
+        let moments = &self.moments;
+        // `min != max` means a sample differed from the first, so `scale > 0`.
+        let std_dev = (moments.m2 / (n - 1) as Value).sqrt();
+        if !(std_dev > 0.0 && std_dev.is_finite()) {
+            return None;
+        }
+        let high = moments.offset(self.max);
+        let low = -moments.offset(self.min);
+        let g = if high >= low { high } else { -low };
+        Some((n, g / std_dev))
+    }
+}
+
+/// Two-sided p-value of Grubbs' test for statistic `g` over `n` samples, by the usual Bonferroni
+/// bound `min(1, 2n · P(T > t))`, with `T` a Student t on `n - 2` degrees of freedom,
+/// `t² = (n - 2)·q / (1 - q)` and `q = n·g² / (n - 1)²` — the relation the ESD critical value
+/// uses (`esd_outlier_detector.rs`), solved for `t`.
+///
+/// Under that substitution the t tail is `½·I_{1-q}((n - 2)/2, ½)`, a regularised incomplete beta
+/// at `1 - q`, so `t` never needs computing: a `g` at its ceiling `(n - 1)/√n` (`q = 1`) gives 0
+/// rather than an infinite `t`, and `g = 0` gives 1.
+fn grubbs_p_value(n: usize, g: Value) -> Option<Value> {
+    let n = n as Value;
+    // Rounding can put `g` a hair past its ceiling; `q` cannot exceed 1.
+    let q = (n * g * g / ((n - 1.0) * (n - 1.0))).clamp(0.0, 1.0);
+    let tail = statrs::function::beta::checked_beta_reg((n - 2.0) / 2.0, 0.5, 1.0 - q).ok()?;
+    Some((n * tail).min(1.0))
+}
+
+impl RdbSerializable for GrubbsState {
+    fn rdb_save(&self, rdb: *mut RedisModuleIO) {
+        self.moments.rdb_save(rdb);
+        raw::save_double(rdb, self.min);
+        raw::save_double(rdb, self.max);
+        rdb_save_bool(rdb, self.infinite);
+    }
+
+    fn rdb_load(rdb: *mut RedisModuleIO) -> ValkeyResult<Self>
+    where
+        Self: Sized,
+    {
+        Ok(Self {
+            moments: ScaledMoments::rdb_load(rdb)?,
+            min: raw::load_double(rdb)?,
+            max: raw::load_double(rdb)?,
+            infinite: rdb_load_bool(rdb)?,
+        })
+    }
+}
+
+impl Hash for GrubbsState {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.moments.hash(state);
+        hash_f64(self.min, state);
+        hash_f64(self.max, state);
+        self.infinite.hash(state);
+    }
+}
+
+/// Defines a Grubbs aggregator over a boxed [`GrubbsState`]: the two differ only in what
+/// `current` reports. Boxed because the 64-byte state inline would grow every [`Aggregator`]
+/// from 40 bytes — each `GROUPBY` dense-table slot and compaction rule included. Like
+/// [`RateAggregator`], it costs an allocation per aggregator instead;
+/// [`AggregationHandler::reset`] reuses it.
+macro_rules! grubbs_aggregator {
+    ($(#[$doc:meta])* $name:ident, |$n:ident, $g:ident| $current:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Default, Debug, Hash, PartialEq, GetSize)]
+        pub struct $name(Box<GrubbsState>);
+
+        impl AggregationHandler for $name {
+            fn update(&mut self, _timestamp: Timestamp, value: Value) -> bool {
+                self.0.add(value)
+            }
+            fn reset(&mut self) {
+                *self.0 = GrubbsState::default();
+            }
+            fn current(&self) -> Option<Value> {
+                let ($n, $g) = self.0.statistic()?;
+                $current
+            }
+        }
+
+        impl RdbSerializable for $name {
+            fn rdb_save(&self, rdb: *mut RedisModuleIO) {
+                self.0.rdb_save(rdb);
+            }
+
+            fn rdb_load(rdb: *mut RedisModuleIO) -> ValkeyResult<Self>
+            where
+                Self: Sized,
+            {
+                GrubbsState::rdb_load(rdb).map(|state| Self(Box::new(state)))
+            }
+        }
+    };
+}
+
+grubbs_aggregator!(
+    /// Grubbs' statistic for the bucket: how many sample standard deviations its most extreme
+    /// sample sits from the bucket mean, positive for a high outlier and negative for a low
+    /// one. See [`GrubbsState::statistic`].
+    GrubbsAggregator,
+    |_n, g| Some(g)
+);
+
+grubbs_aggregator!(
+    /// The two-sided p-value of Grubbs' test for the bucket's most extreme sample: comparable
+    /// across buckets of different sizes, where the statistic itself is capped at
+    /// `(n - 1)/√n`. See [`grubbs_p_value`].
+    GrubbsPValueAggregator,
+    |n, g| grubbs_p_value(n, g)
+);
+
 /// State for rate/increase calculations of monotonically increasing counters, with resets.
 ///
 /// The last value is carried across bucket boundaries ([`AggregationHandler::reset`] keeps it),
@@ -1123,6 +1384,8 @@ pub enum Aggregator {
     SumIf(SumIfAggregator),
     VarP(VarPAggregator),
     VarS(VarSAggregator),
+    Grubbs(GrubbsAggregator),
+    GrubbsPValue(GrubbsPValueAggregator),
 }
 
 impl Default for Aggregator {
@@ -1164,6 +1427,10 @@ impl TryFrom<AggregationType> for Aggregator {
             AggregationType::VarP => Aggregator::VarP(VarPAggregator::default()),
             AggregationType::VarS => Aggregator::VarS(VarSAggregator::default()),
             AggregationType::Sum => Aggregator::Sum(SumAggregator::default()),
+            AggregationType::Grubbs => Aggregator::Grubbs(GrubbsAggregator::default()),
+            AggregationType::GrubbsPValue => {
+                Aggregator::GrubbsPValue(GrubbsPValueAggregator::default())
+            }
         })
     }
 }
@@ -1197,6 +1464,8 @@ impl RdbSerializable for Aggregator {
             Aggregator::StdS(agg) => agg.rdb_save(rdb),
             Aggregator::VarP(agg) => agg.rdb_save(rdb),
             Aggregator::VarS(agg) => agg.rdb_save(rdb),
+            Aggregator::Grubbs(agg) => agg.rdb_save(rdb),
+            Aggregator::GrubbsPValue(agg) => agg.rdb_save(rdb),
         }
     }
 
@@ -1237,6 +1506,10 @@ impl RdbSerializable for Aggregator {
             AggregationType::VarS => VarSAggregator::rdb_load(rdb).map(Aggregator::VarS),
             AggregationType::Sum => SumAggregator::rdb_load(rdb).map(Aggregator::Sum),
             AggregationType::SumIf => SumIfAggregator::rdb_load(rdb).map(Aggregator::SumIf),
+            AggregationType::Grubbs => GrubbsAggregator::rdb_load(rdb).map(Aggregator::Grubbs),
+            AggregationType::GrubbsPValue => {
+                GrubbsPValueAggregator::rdb_load(rdb).map(Aggregator::GrubbsPValue)
+            }
         }
     }
 }
@@ -1272,6 +1545,8 @@ impl Aggregator {
             Aggregator::VarS(_) => AggregationType::VarS,
             Aggregator::Sum(_) => AggregationType::Sum,
             Aggregator::SumIf(_) => AggregationType::SumIf,
+            Aggregator::Grubbs(_) => AggregationType::Grubbs,
+            Aggregator::GrubbsPValue(_) => AggregationType::GrubbsPValue,
         }
     }
 
@@ -1370,6 +1645,94 @@ mod rdb_tests {
             Aggregator::Max(MaxAggregator(None)),
         ] {
             assert_eq!(round_trip(&agg).current(), None);
+        }
+    }
+
+    #[test]
+    fn grubbs_state_round_trips() {
+        let makers: [fn(GrubbsState) -> Aggregator; 2] = [
+            |state| Aggregator::Grubbs(GrubbsAggregator(Box::new(state))),
+            |state| Aggregator::GrubbsPValue(GrubbsPValueAggregator(Box::new(state))),
+        ];
+        for make in makers {
+            let mut state = GrubbsState::default();
+            for value in [10.0, 12.0, 11.0, 15.0] {
+                state.add(value);
+            }
+            let agg = make(state);
+            let loaded = round_trip(&agg);
+            assert_eq!(loaded, agg);
+            assert_eq!(loaded.aggregation_type(), agg.aggregation_type());
+
+            // The loaded state keeps accumulating as the original would.
+            let (mut original, mut loaded) = (agg, loaded);
+            original.update(5, 9.0);
+            loaded.update(5, 9.0);
+            assert_eq!(loaded.current(), original.current());
+
+            let mut infinite = GrubbsState::default();
+            infinite.add(f64::INFINITY);
+            let infinite = make(infinite);
+            assert_eq!(round_trip(&infinite), infinite);
+
+            let empty = make(GrubbsState::default());
+            assert_eq!(round_trip(&empty), empty);
+        }
+    }
+}
+
+#[cfg(test)]
+mod grubbs_p_value_tests {
+    use super::grubbs_p_value;
+    use statrs::distribution::{ContinuousCDF, StudentsT};
+
+    /// The two-sided critical value of Grubbs' test, the way ESD computes it: from the
+    /// t quantile, not the incomplete beta `grubbs_p_value` uses.
+    fn critical_value(n: usize, alpha: f64) -> f64 {
+        let n = n as f64;
+        let t = StudentsT::new(0.0, 1.0, n - 2.0)
+            .unwrap()
+            .inverse_cdf(1.0 - alpha / (2.0 * n));
+        (n - 1.0) / n.sqrt() * (t * t / (n - 2.0 + t * t)).sqrt()
+    }
+
+    #[test]
+    fn p_value_at_the_critical_value_is_alpha() {
+        for n in [3, 4, 5, 10, 30, 100, 1000] {
+            for alpha in [0.1, 0.05, 0.01, 1e-4] {
+                let g = critical_value(n, alpha);
+                let p = grubbs_p_value(n, g).unwrap();
+                assert!(
+                    (p - alpha).abs() <= 1e-6 * alpha,
+                    "n {n}, alpha {alpha}: {p}"
+                );
+                assert_eq!(grubbs_p_value(n, -g), Some(p), "two-sided");
+            }
+        }
+    }
+
+    #[test]
+    fn p_value_matches_the_published_table() {
+        // NIST/SEMATECH e-Handbook, Grubbs' test: two-sided, n = 10, alpha = 0.05, G = 2.290.
+        let p = grubbs_p_value(10, 2.290).unwrap();
+        assert!((p - 0.05).abs() < 1e-3, "{p}");
+    }
+
+    #[test]
+    fn p_value_bounds() {
+        for n in [3, 10, 100] {
+            let ceiling = (n as f64 - 1.0) / (n as f64).sqrt();
+            assert_eq!(grubbs_p_value(n, 0.0), Some(1.0));
+            // At the ceiling up to rounding in `q`, which can leave it a hair below 1.
+            assert!(grubbs_p_value(n, ceiling).unwrap() < 1e-12);
+            // Rounding past the ceiling must not escape the domain.
+            assert_eq!(grubbs_p_value(n, ceiling * (1.0 + 1e-12)), Some(0.0));
+            let mut previous = 1.0;
+            for step in 1..=20 {
+                let p = grubbs_p_value(n, ceiling * step as f64 / 20.0).unwrap();
+                assert!((0.0..=previous).contains(&p), "n {n}, step {step}: {p}");
+                previous = p;
+            }
         }
     }
 }

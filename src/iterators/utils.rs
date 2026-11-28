@@ -1612,6 +1612,8 @@ mod tests {
             AggregationType::Sum,
             AggregationType::VarP,
             AggregationType::VarS,
+            AggregationType::Grubbs,
+            AggregationType::GrubbsPValue,
         ];
         let alignments = [
             BucketAlignment::Default,

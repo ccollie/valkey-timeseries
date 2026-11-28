@@ -108,6 +108,8 @@ Supported `aggregator` values for `AGGREGATION`:
 | `var.s`    | Sample variance.                                                                                       |
 | `std.p`    | Population standard deviation.                                                                         |
 | `std.s`    | Sample standard deviation.                                                                             |
+| `grubbs`   | Grubbs' statistic of the bucket's most extreme sample (see [TS.RANGE](./ts.range.md#statistical-aggregators)).                 |
+| `grubbs.pvalue` | Two-sided p-value of Grubbs' outlier test for the bucket (see [TS.RANGE](./ts.range.md#statistical-aggregators)).         |
 | `increase` | Counter increase over the bucket (handles counter resets).                                             |
 | `rate`     | Counter rate per second over the bucket window (`increase / window_seconds`).                          |
 | `irate`    | Instantaneous per-second rate from the last two samples in the bucket/window (handles counter resets). |

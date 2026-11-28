@@ -119,6 +119,27 @@ Control bucket alignment:
 | `std.s`    | Sample standard deviation     | `NaN` (if < 2 samples) |
 | `var.p`    | Population variance           | `NaN`                  |
 | `var.s`    | Sample variance               | `NaN` (if < 2 samples) |
+| `grubbs`        | Grubbs' statistic of the most extreme sample    | `NaN` (if < 3 samples) |
+| `grubbs.pvalue` | Two-sided p-value of Grubbs' outlier test       | `NaN` (if < 3 samples) |
+
+`grubbs` is how many sample standard deviations the bucket's most extreme sample sits from the bucket mean,
+`max(max - avg, avg - min) / std.s`, positive when that sample is high and negative when it is low (a tie reports the
+high side). It does not depend on sample order and carries nothing between buckets. Its largest possible value grows
+with the bucket's sample count `n`, as `(n - 1) / sqrt(n)` (1.15 at `n` = 3, 2.85 at 10, 7.6 at 60), so one
+threshold does not suit buckets of different sizes. `grubbs.pvalue` gives the two-sided p-value of Grubbs' test
+instead, which does: a value below 0.01 means a sample that extreme would turn up by chance in fewer than 1% of
+buckets of that size drawn from a normal distribution. It uses the usual Bonferroni form, accurate for small p-values
+and capped at 1.
+
+Both are `NaN` when the bucket has fewer than three samples, and when any sample is infinite. A bucket whose samples
+are all equal has no outlier: `grubbs` is 0 and `grubbs.pvalue` is 1. `NaN` samples are ignored and do not count
+towards the three. Both are also accepted as `GROUPBY ... REDUCE` reducers, where they score the most extreme member at
+each timestamp against its group (see [TS.MRANGE](./ts.mrange.md)).
+
+Grubbs' test looks for one outlier per bucket. Two similar spikes in one bucket inflate `std.s` and hide each other;
+[TS.OUTLIERS](./ts.outliers.md) `METHOD ESD` handles several. A trend within a bucket also inflates `std.s`, so keep
+buckets short relative to drift, and a level shift between buckets scores about 0, since each bucket is judged only
+against itself. These are Valkey TimeSeries extensions; RedisTimeSeries rejects them.
 
 ### Counter/Rate Aggregators
 

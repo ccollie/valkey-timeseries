@@ -231,7 +231,7 @@ Data retrieval is highly flexible, supporting filtering, aggregation, and arithm
 * **Filtering:** Queries use label matchers (e.g., `TS.MRANGE ... FILTER region=us-east metric!=cpu`) to select the
   target series.
 * **Aggregation:** Raw samples can be aggregated at query time using functions such as `avg`, `sum`, `min`, `max`,
-  `count`, `first`, `last`, `std.p`, `std.s`, `var.p`, and `var.s`.
+  `count`, `first`, `last`, `std.p`, `std.s`, `var.p`, `var.s`, `grubbs`, and `grubbs.pvalue`.
 * **Alignment:** Time buckets can be aligned to specific intervals to ensure consistent reporting across different
   series.
 
@@ -274,7 +274,7 @@ CPU roughly by the ratio of samples per bucket. Results are exact for every aggr
 `countall`, `countnan`, `min`, `max`, `range`, `avg`, `std.p`, `std.s`, `var.p`, `var.s`, including their filtered
 variants such as `countif`/`sumif` with an inline condition): each shard ships one partial-state series per (group,
 shard), and the coordinator merges and finalizes them per bucket. The remaining reducers (`share`, `all`, `any`,
-`none`) fall back to per-series bucket transport; `first`, `last`, `rate`, `irate` and `increase` are not accepted as
+`none`, `grubbs`, `grubbs.pvalue`) fall back to per-series bucket transport; `first`, `last`, `rate`, `irate` and `increase` are not accepted as
 reducers. `COUNT` and reversal (`TS.MREVRANGE`) are always applied at the coordinator.
 
 Grouped `TS.MRANGE`/`TS.MREVRANGE` results can differ in trailing floating-point digits between cluster and standalone

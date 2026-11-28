@@ -11,6 +11,15 @@ import time
 import pytest
 
 
+def naive_grubbs(values):
+    """Grubbs' statistic, signed towards the more extreme side (a tie counts as high)."""
+    n = len(values)
+    mean = sum(values) / n
+    std = (sum((v - mean) ** 2 for v in values) / (n - 1)) ** 0.5
+    high, low = max(values) - mean, mean - min(values)
+    return (high if high >= low else -low) / std
+
+
 class TestTimeSeriesMRange(ValkeyTimeSeriesTestCaseBase):
 
     def setup_data(self):
@@ -185,6 +194,30 @@ class TestTimeSeriesMRange(ValkeyTimeSeriesTestCaseBase):
                 'TS.MRANGE', self.start_ts, self.start_ts + 100,
                 'FILTER', 'sensor=temp',
                 'GROUPBY', 'sensor', 'REDUCE', reducer)
+
+    def test_mrange_groupby_reduce_grubbs(self):
+        """GRUBBS as a reducer scores the most extreme member at each timestamp against its peers"""
+        members = {'h1': [10, 20, 5], 'h2': [11, 21, 5], 'h3': [9, 19, 5], 'h4': [30, 20.5, 5]}
+        for key, values in members.items():
+            self.client.execute_command('TS.CREATE', key, 'LABELS', 'svc', 'api', 'dc', 'east')
+            for i, value in enumerate(values):
+                self.client.execute_command('TS.ADD', key, (i + 1) * 1000, value)
+        by_ts = list(zip(*members.values()))
+
+        result = self.client.execute_command('TS.MRANGE', '-', '+', 'FILTER', 'svc=api',
+                                             'GROUPBY', 'dc', 'REDUCE', 'grubbs')
+        assert len(result) == 1
+        values = [float(v) for _, v in result[0][2]]
+        assert values[0] == pytest.approx(naive_grubbs(by_ts[0]))
+        assert values[0] > 1.4, "h4 stands out at the first timestamp"
+        assert values[1] == pytest.approx(naive_grubbs(by_ts[1]))
+        assert values[2] == 0, "identical members: no outlier"
+
+        result = self.client.execute_command('TS.MRANGE', '-', '+', 'FILTER', 'svc=api',
+                                             'GROUPBY', 'dc', 'REDUCE', 'grubbs.pvalue')
+        pvalues = [float(v) for _, v in result[0][2]]
+        assert all(0 <= p <= 1 for p in pvalues)
+        assert pvalues[2] == 1
 
     def test_mrange_empty(self):
 

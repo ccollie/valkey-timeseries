@@ -728,6 +728,57 @@ class TestTimeSeriesRange(ValkeyTimeSeriesTestCaseBase):
         assert len(result) == 1
         assert float(result[0][1]) == pytest.approx(3.5, abs=0.01)
 
+    def test_grubbs_aggregation(self):
+        """GRUBBS: how far each bucket's most extreme sample sits from its mean, in sample stds"""
+        self.setup_aggregation_data()
+
+        # [1..6]: mean 3.5, sample std sqrt(3.5); 1 and 6 tie at 2.5, reported as the high side
+        result = self.client.execute_command('TS.RANGE', 'agg_test', '-', '+',
+                                             'AGGREGATION', 'GRUBBS', 7000)
+        assert len(result) == 1
+        assert float(result[0][1]) == pytest.approx(2.5 / math.sqrt(3.5))
+
+        # Signed by the side the outlier is on; the p-value is two-sided
+        for key, values, sign in (('grubbs_high', (10, 10.5, 9.5, 10.2, 9.8, 14), 1),
+                                  ('grubbs_low', (10, 9.5, 10.5, 9.8, 10.2, 6), -1)):
+            for i, value in enumerate(values):
+                self.client.execute_command('TS.ADD', key, (i + 1) * 1000, value)
+            g = float(self.client.execute_command('TS.RANGE', key, '-', '+',
+                                                  'AGGREGATION', 'grubbs', 7000)[0][1])
+            assert g * sign > 1.9  # the ceiling at n = 6 is 5 / sqrt(6) ≈ 2.04
+            p = float(self.client.execute_command('TS.RANGE', key, '-', '+',
+                                                  'AGGREGATION', 'grubbs.pvalue', 7000)[0][1])
+            assert 0 <= p < 0.01
+
+        # An unremarkable bucket has a large p-value
+        p = float(self.client.execute_command('TS.RANGE', 'agg_test', '-', '+',
+                                              'AGGREGATION', 'grubbs.pvalue', 7000)[0][1])
+        assert 0.5 < p <= 1
+
+        # The statistic is scale-invariant, including where squared deviations overflow or underflow
+        for scale in (1, 1e155, 1e-170):
+            key = f'grubbs_scale:{scale}'
+            for i, value in enumerate((0, scale, 2 * scale)):
+                self.client.execute_command('TS.ADD', key, (i + 1) * 1000, value)
+            result = self.client.execute_command('TS.RANGE', key, '-', '+',
+                                                 'AGGREGATION', 'grubbs', 7000)
+            assert float(result[0][1]) == pytest.approx(1.0), scale
+
+        # A flat bucket has no outlier
+        for i in range(4):
+            self.client.execute_command('TS.ADD', 'grubbs_flat', (i + 1) * 1000, 5)
+        for agg, expected in (('grubbs', 0), ('grubbs.pvalue', 1)):
+            result = self.client.execute_command('TS.RANGE', 'grubbs_flat', '-', '+',
+                                                 'AGGREGATION', agg, 7000)
+            assert float(result[0][1]) == expected
+
+        # Fewer than three samples: undefined
+        for agg in ('grubbs', 'grubbs.pvalue'):
+            result = self.client.execute_command('TS.RANGE', 'agg_test', 1000, 2000,
+                                                 'AGGREGATION', agg, 7000)
+            assert len(result) == 1
+            assert math.isnan(float(result[0][1]))
+
     def test_all_aggregation_all_true_single_bucket(self):
         """
         ALL aggregator: when all samples in the bucket are "true" (non-zero),

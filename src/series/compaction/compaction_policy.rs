@@ -1280,8 +1280,25 @@ mod rts_grammar_parity {
     #[test]
     fn accepts_every_unfiltered_aggregation() {
         for name in [
-            "avg", "count", "countall", "countnan", "first", "increase", "irate", "last", "min",
-            "max", "range", "rate", "std.s", "std.p", "sum", "var.s", "var.p",
+            "avg",
+            "count",
+            "countall",
+            "countnan",
+            "first",
+            "increase",
+            "irate",
+            "last",
+            "min",
+            "max",
+            "range",
+            "rate",
+            "std.s",
+            "std.p",
+            "sum",
+            "var.s",
+            "var.p",
+            "grubbs",
+            "grubbs.pvalue",
         ] {
             assert!(!AggregationType::try_from(name).unwrap().is_filtered());
             assert!(

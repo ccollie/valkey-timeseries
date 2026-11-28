@@ -430,6 +430,29 @@ class TestTimeSeriesMRangeClustered(ValkeyTimeSeriesClusterTestCase):
             val = float(val.decode())
             assert val >= 20
 
+    def test_mrange_cme_groupby_reduce_grubbs(self):
+        """GRUBBS reduces on the coordinator: members spread over shards are scored together."""
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        members = {'h:{a}': [10, 5], 'h:{b}': [11, 5], 'h:{c}': [9, 5], 'h:{d}': [30, 5]}
+        for key, values in members.items():
+            cluster_client.execute_command('TS.CREATE', key, 'LABELS', 'svc', 'api', 'dc', 'east')
+            for i, value in enumerate(values):
+                cluster_client.execute_command('TS.ADD', key, (i + 1) * 1000, value)
+
+        first = [10, 11, 9, 30]
+        mean = sum(first) / 4
+        std = (sum((v - mean) ** 2 for v in first) / 3) ** 0.5
+        client = self.new_client_for_primary(0)
+        for reducer in ('grubbs', 'grubbs.pvalue'):
+            result = client.execute_command('TS.MRANGE', '-', '+', 'FILTER', 'svc=api',
+                                            'GROUPBY', 'dc', 'REDUCE', reducer)
+            assert len(result) == 1
+            values = [float(v) for _, v in result[0][2]]
+            if reducer == 'grubbs':
+                assert values == [pytest.approx((30 - mean) / std), 0]
+            else:
+                assert 0 <= values[0] < 1 and values[1] == 1
+
     def test_mrange_cme_groupby_reduce_max(self):
         """Test TS.MRANGE GROUPBY with REDUCE max across slots."""
         self.setup_clustered_data()

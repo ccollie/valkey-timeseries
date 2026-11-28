@@ -1575,6 +1575,8 @@ mod tests {
             AggregationType::Sum,
             AggregationType::VarP,
             AggregationType::VarS,
+            AggregationType::Grubbs,
+            AggregationType::GrubbsPValue,
         ];
 
         let inputs: Vec<Vec<Sample>> = vec![

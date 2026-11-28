@@ -115,6 +115,8 @@ pub enum AggregationType {
     StdP = 21,
     VarS = 22,
     VarP = 23,
+    Grubbs = 24,
+    GrubbsPvalue = 25,
 }
 impl AggregationType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -147,6 +149,8 @@ impl AggregationType {
             Self::StdP => "AGGREGATION_TYPE_STD_P",
             Self::VarS => "AGGREGATION_TYPE_VAR_S",
             Self::VarP => "AGGREGATION_TYPE_VAR_P",
+            Self::Grubbs => "AGGREGATION_TYPE_GRUBBS",
+            Self::GrubbsPvalue => "AGGREGATION_TYPE_GRUBBS_PVALUE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -176,6 +180,8 @@ impl AggregationType {
             "AGGREGATION_TYPE_STD_P" => Some(Self::StdP),
             "AGGREGATION_TYPE_VAR_S" => Some(Self::VarS),
             "AGGREGATION_TYPE_VAR_P" => Some(Self::VarP),
+            "AGGREGATION_TYPE_GRUBBS" => Some(Self::Grubbs),
+            "AGGREGATION_TYPE_GRUBBS_PVALUE" => Some(Self::GrubbsPvalue),
             _ => None,
         }
     }

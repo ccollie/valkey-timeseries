@@ -197,6 +197,8 @@ independently across the series of a group.
 - `sumif` - Sum of values satisfying a condition
 - `var.p` - Population variance
 - `var.s` - Sample variance
+- `grubbs` - Grubbs' statistic: the most extreme sample's distance from the bucket mean, in sample standard deviations
+- `grubbs.pvalue` - Two-sided p-value of Grubbs' outlier test for the bucket
 
 **Example:**
 
@@ -266,6 +268,10 @@ GROUPBY region REDUCE sum
 **Supported reducers:**
 
 Supports all aggregators except `first`, `last`, `rate`, `irate`, and `increase` (e.g., `avg`, `sum`, `count`, `max`, `min`, etc.)
+
+`grubbs` and `grubbs.pvalue` as reducers score the group's most extreme member at each timestamp against the other
+members: for example `AGGREGATION avg 1m GROUPBY dc REDUCE grubbs` finds how far the odd host out in each data centre
+sits from its peers. The reply gives the score, not which member it was.
 
 #### Inline condition: reducerop value
 

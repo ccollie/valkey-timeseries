@@ -107,7 +107,7 @@ class TestTSCreateRule(ValkeyTimeSeriesTestCaseBase):
         """Test rule creation with different aggregation types"""
         aggregators = [
             "avg", "sum", "min", "max", "count", "first", "increase", "last",
-            "std.p", "std.s", "var.p", "var.s", "range", "rate"
+            "std.p", "std.s", "var.p", "var.s", "range", "rate", "grubbs", "grubbs.pvalue"
         ]
 
         for i, agg in enumerate(aggregators):
