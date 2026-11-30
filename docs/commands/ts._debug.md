@@ -47,6 +47,7 @@ TS._DEBUG <subcommand> [arguments]
 | `INFLIGHT`        | List this node's fan-out requests still waiting on peers |
 | `PEER_REQUESTS`   | Count, or list with `VERBOSE`, the fan-out requests this node is serving for peers (cluster mode only) |
 | `REFRESH_CLUSTERMAP` | Rebuild this node's cluster map from `CLUSTER NODES` now and report a map of `outcome` (`changed`, `unchanged` or `superseded`), `consistent`, `shards` and `fingerprint` (a string). Cluster mode only; a failed rebuild keeps the previous map and errors |
+| `OPTIMIZE_PROMQL` | Show a PromQL query as the optimizer rewrites it before evaluation: `OPTIMIZE_PROMQL <query> [RANGE]`. The query is checked and parsed as `TS.QUERY` does; with `RANGE` the rewrite is a range query's, which leaves the filter push-down to the data-derived pass while `ts-promql-derived-filter-pushdown` is on. With `ts-promql-optimize-queries` off the query comes back unchanged |
 | `LIST_CONFIGS`    | List module configuration parameters and current values |
 | `PANIC_NEXT_ANALYSIS_JOB` | Make the next background analysis job (`TS.OUTLIERS` on a large range) panic, to test that its client still gets an error reply |
 | `FAIL_NEXT_COMPACTION` | Make the next compaction rule application fail, to test dirty-rule recovery. Replies `OK` |
