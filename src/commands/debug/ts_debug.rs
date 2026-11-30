@@ -6,7 +6,6 @@ use super::query_cache::clear_query_cache;
 use super::string_pool_stats::string_pool_stats;
 use crate::commands::CommandArgIterator;
 use crate::commands::analysis_runner::panic_next_analysis_job;
-use crate::commands::command_parser::parse_query_index_command_args;
 use crate::common::context::get_current_db;
 use crate::common::replies::*;
 use crate::fanout::{
@@ -150,26 +149,6 @@ fn refresh_clustermap(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyRes
     Ok(())
 }
 
-/// Runs a query against this node's *local* index only, bypassing the cluster fanout that
-/// `TS.QUERYINDEX` performs. This is primarily used by tests to assert per-node index state (for
-/// example, that a source node's index was cleared after an atomic slot migration, which a
-/// fanned-out `TS.QUERYINDEX` cannot observe because peers may still hold the keys).
-///
-/// TS._DEBUG QUERYINDEX <filter> [<filter> ...]
-fn local_query_index(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
-    // HASHTAG and LOCAL are accepted by the shared parser but meaningless here: this path
-    // never fans out, so they are discarded.
-    let (options, _tags, _local) = parse_query_index_command_args(args)?;
-    let mut keys = series_keys_by_selectors(ctx, &options.matchers, options.date_range)?;
-    keys.sort_unstable();
-
-    reply_with_array(ctx, keys.len());
-    for key in keys.iter() {
-        reply_with_slice(ctx, key);
-    }
-    Ok(())
-}
-
 /// Reports whether series and the index share their key allocations in the selected db. With a
 /// key: `1` when that series and its directory entry hold the very same allocation
 /// (`Arc::ptr_eq`), `0` when each holds its own, null when the key does not exist, and a
@@ -261,10 +240,6 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "Make every peer share this node serves sleep <ms> (at most 60000) off the GIL before running; 0 turns it off (tests slow shards)",
         ),
         (
-            "TS._DEBUG QUERYINDEX <filter> [<filter> ...]",
-            "Query this node's local index only (no cluster fanout)",
-        ),
-        (
             "TS._DEBUG KEYSHARING [key]",
             "Whether a series and its index entry share one key allocation (1/0), or [indexed, shared] for the selected db",
         ),
@@ -348,7 +323,6 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         "INDEXMEMORY" => index_memory(ctx, &mut itr),
         "INFLIGHT" => inflight(ctx, &mut itr),
         "PEER_REQUESTS" => peer_requests_cmd(ctx, &mut itr),
-        "QUERYINDEX" => local_query_index(ctx, &mut itr),
         "KEYSHARING" => key_sharing(ctx, &mut itr),
         "REFRESH_CLUSTERMAP" => refresh_clustermap(ctx, &mut itr),
         "FANOUT_SHARE_DELAY" => fanout_share_delay(ctx, &mut itr),
