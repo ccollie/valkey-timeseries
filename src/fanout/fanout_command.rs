@@ -157,6 +157,11 @@ pub fn exec_command<OP: FanoutCommand, F>(
 where
     F: FnOnce(OP, FanoutCommandResult) + Send + 'static,
 {
+    // Validate up front (cluster mode enabled, not in MULTI/Lua) so we fail early
+    // with a clear error before setting up any fanout machinery or dispatching
+    // local/remote requests.
+    validate_cluster_exec(ctx)?;
+
     // A command sent without `fanout_operation!` is refused by every remote peer, though the
     // local share, which calls `get_local_response` directly, still runs.
     debug_assert!(

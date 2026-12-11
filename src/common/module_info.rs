@@ -17,6 +17,7 @@ use crate::series::index::{
     IndexCounts, MeasuredIndexMemory, index_counts_by_db, measured_index_memory, roaring_heap_bytes,
 };
 use metered::Scalar;
+use std::sync::atomic::Ordering;
 use valkey_module::{
     InfoContext, InfoContextBuilderFieldBottomLevelValue as InfoValue, Status, ValkeyResult, raw,
 };
@@ -165,7 +166,7 @@ impl InfoSection {
     /// holds for [`Self::fields`].
     fn readable_in_crash_report(self) -> bool {
         match self {
-            InfoSection::Index => true,
+            InfoSection::Index | InfoSection::Promql => true,
             InfoSection::Metrics(_) => metrics::registries_built(),
         }
     }

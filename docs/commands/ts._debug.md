@@ -866,6 +866,7 @@ TS._DEBUG LIST_CONFIGS [VERBOSE]
 | `ts-fanout-probe-interval`     | duration | 250 ms          | How often (ms) a coordinator probes the nodes still owing a fanout answer (0 = off; otherwise 50-5000) |
 | `ts-fanout-probe-timeout`      | duration | 1750 ms         | How long (ms) a probed node may stay silent before the fanout fails (100-60000)         |
 | `ts-cluster-map-expiration-ms` | duration | 750 ms          | How long (ms) cluster slot-map entries are cached; `0` disables caching                 |
+| `ts-fanout-rollup-pushdown`    | boolean  | `yes`           | Shard-side grid evaluation for clustered TS.QUERY/TS.QUERYRANGE: stepped selection of bare selectors over a range query's step grid, PromQL range-vector functions (`rate`, `*_over_time`, …), and either fused with a reducing aggregation. Not a compatibility knob; disable only as a diagnostic revert to coordinator-side evaluation over the raw span |
 | `ts-outliers-max-samples`      | integer  | 1000000         | Most samples one `TS.OUTLIERS` request may read (minimum 1000) |
 | `ts-index-persist`             | boolean  | `yes`           | Persist the postings index as an RDB aux field instead of rebuilding it on load         |
 | `debug-mode`                   | boolean  | `no`            | Enable the `TS._DEBUG` command surface                                                   |

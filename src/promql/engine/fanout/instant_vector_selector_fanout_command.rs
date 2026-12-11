@@ -120,6 +120,8 @@ impl FanoutCommand for InstantVectorSelectorFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(INSTANT_SELECTOR_FANOUT, InstantVectorSelectorFanoutCommand);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -380,6 +380,8 @@ impl FanoutCommand for GridFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(GRID_FANOUT, GridFanoutCommand);
+
 /// A grid request this node cannot honour as asked: logged here with the reason,
 /// answered as unsupported (see [`decode_request`]).
 fn unsupported(reason: impl std::fmt::Display) -> ValkeyError {
