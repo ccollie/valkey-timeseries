@@ -1132,7 +1132,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
     """TS._DEBUG METRICS: the module metrics registries."""
 
     SECTIONS = ['asm', 'chunk', 'clustermap', 'compaction', 'exec', 'fanout',
-                'index_reconciliation', 'rdb', 'blocked_read', 'string_interning', 'task']
+                'index_reconciliation', 'promql', 'rdb', 'blocked_read', 'string_interning', 'task']
     # Within a section, metrics are sorted by family name (a counter's name before `_total`).
     RDB_METRICS = ['rdb_load_failures_total', 'rdb_load_repairs_total',
                    'rdb_load_tolerated_total', 'rdb_loads_total',
@@ -1196,7 +1196,7 @@ class TestDebugMetrics(ValkeyTimeSeriesTestCaseDebugMode):
 
     def test_unknown_section_lists_valid_ones(self):
         with pytest.raises(ResponseError,
-                           match="unknown METRICS section 'bogus'.*asm, chunk, clustermap, compaction, exec, fanout, index_reconciliation, rdb, blocked_read, string_interning, task"):
+                           match="unknown METRICS section 'bogus'.*asm, chunk, clustermap, compaction, exec, fanout, index_reconciliation, promql, rdb, blocked_read, string_interning, task"):
             self.client.execute_command('TS._DEBUG', 'METRICS', 'rdb', 'bogus')
 
     def test_string_interning(self):

@@ -23,7 +23,6 @@ pub(crate) use crate::commands::fanout_codec::generated;
 // Re-export commonly used types from submodules for public API convenience.
 pub use engine::QueryOptions;
 
-use crate::promql::engine::register_fanout_commands;
 pub(crate) use error::EvalResult;
 pub use error::{EvaluationError, QueryError, QueryResult};
 use exec::PreloadMap;
@@ -33,7 +32,6 @@ pub(crate) use model::EvalContext;
 pub use model::{InstantSample, QueryValue, RangeSample};
 pub(crate) use time::{MAX_GRID_STEPS, duration_ms};
 pub(crate) use utils::{check_operator_chains, check_query_depth};
-use valkey_module::ValkeyResult;
 
 pub(crate) use functions::register_parser_functions;
 
@@ -49,10 +47,6 @@ pub(crate) fn parse_query(query: &str) -> Result<promql_parser::parser::Expr, St
         crate::common::logging::log_debug(format!("PromQL parser panicked: {why}"));
         Err(format!("the parser refused the query: {why}"))
     })
-}
-
-pub(crate) fn register_promql_fanout() -> ValkeyResult<()> {
-    register_fanout_commands()
 }
 
 #[cfg(test)]

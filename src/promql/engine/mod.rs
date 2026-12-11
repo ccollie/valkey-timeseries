@@ -35,7 +35,7 @@ use crate::common::Timestamp;
 use crate::common::replies::CancelToken;
 use crate::common::time::current_time_millis;
 use crate::promql::time::duration_ms;
-pub(crate) use fanout::*;
+pub(in crate::promql) use fanout::*;
 pub use promql_engine::{evaluate_instant, evaluate_range};
 pub(in crate::promql) use query_limits::*;
 pub use query_reader::*;

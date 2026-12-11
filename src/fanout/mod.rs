@@ -45,7 +45,6 @@ pub(crate) use registry::{
     FANOUT_OPERATIONS, RegisteredOperation, fanout_operation, registered_operation,
     validate_fanout_operations,
 };
-pub use registry::register_fanout_operation;
 pub(crate) use workers::hold_request_lane;
 
 pub(crate) fn init_fanout(ctx: &Context) {

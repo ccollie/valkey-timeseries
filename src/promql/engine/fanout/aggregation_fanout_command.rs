@@ -276,6 +276,8 @@ impl FanoutCommand for AggregationFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(AGGREGATION_FANOUT, AggregationFanoutCommand);
+
 /// This shard's half of `operation` over the instant vector it read: the
 /// partial states of a reduction, or the samples a selection keeps (or
 /// `count_values` counts), stamped with `eval_timestamp`, and how many series

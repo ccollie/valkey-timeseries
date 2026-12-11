@@ -99,9 +99,10 @@ Valkey module (Rust crate) exposing `TS.*` commands via `valkey_module!` in `src
 - `src/fanout/` + `src/commands/**/*_fanout_command.rs` — cluster fanout over the protobuf
   contract in `proto/v1/`. Each op declares itself with `fanout_operation!` next to its impl (a
   `linkme` slice, `FANOUT_OPERATIONS`); a missing declaration trips a `debug_assert!` on send
-  (12 ops: LabelStats, LabelTotals, Card, LabelSearch, MDel, MGet, MRange, QueryIndex,
-  QueryLabels, StringPoolStats, IndexMemory, DebugMetrics — the last three back
-  `TS._DEBUG STRINGPOOLSTATS` / `INDEXMEMORY` / `METRICS`).
+  (13 TS ops: LabelStats, LabelTotals, Card, LabelSearch, MDel, MGet, MRange, QueryIndex,
+  QueryLabels, StringPoolStats, IndexMemory, DebugMetrics, ClearQueryCache — the last four back
+  `TS._DEBUG STRINGPOOLSTATS` / `INDEXMEMORY` / `METRICS` / `CLEAR_QUERY_CACHE`; PromQL's five
+  push-down ops in `src/promql/engine/fanout/` declare themselves the same way).
 - Other command surfaces beyond RTS: `TS.JOIN` (`src/join/`), `TS.OUTLIERS` + statistical machinery
   (`src/analysis/` — ESD/CUSUM/EWMA/IQR/MAD/z-score/RCF), `TS.ADDBULK`, `TS.LABELSTATS`,
   `TS.METRICNAMES`, `TS.MDEL`, Prometheus-style selectors (`src/parser/`).

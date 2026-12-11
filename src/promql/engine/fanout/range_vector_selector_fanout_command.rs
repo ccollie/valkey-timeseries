@@ -87,6 +87,8 @@ impl FanoutCommand for RangeVectorSelectorFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(RANGE_SELECTOR_FANOUT, RangeVectorSelectorFanoutCommand);
+
 #[cfg(test)]
 mod tests {
     use super::*;

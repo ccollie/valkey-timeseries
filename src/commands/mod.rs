@@ -42,7 +42,6 @@ pub(crate) mod fanout_codec;
 mod label_search_cursor;
 mod label_search_utils;
 mod outliers_cost;
-mod outliers;
 mod promql_utils;
 mod ts_add;
 mod ts_addbulk;
@@ -95,37 +94,6 @@ pub use debug::ts_debug_cmd;
 pub use ts_mget::*;
 pub(crate) use ts_mrange::mrange_lane_stats;
 pub use ts_restore::*;
-use valkey_module::ValkeyResult;
-
-use crate::fanout::register_fanout_operation;
-use debug::{
-    ClearQueryCacheFanoutCommand, IndexMemoryFanoutCommand, MetricsFanoutCommand,
-    StringPoolStatsFanoutCommand,
-};
-use ts_card_fanout_command::CardFanoutCommand;
-use ts_label_search_fanout_command::LabelSearchFanoutCommand;
-use ts_labelstats_fanout_command::LabelStatsFanoutCommand;
-use ts_mdel_fanout_command::MDelFanoutCommand;
-use ts_mget_fanout_command::MGetFanoutCommand;
-use ts_mrange_fanout_command::MRangeFanoutCommand;
-use ts_queryindex_fanout_command::QueryIndexFanoutCommand;
-use ts_querylabels_fanout_command::QueryLabelsFanoutCommand;
-
-pub(crate) fn register_fanout_operations() -> ValkeyResult<()> {
-    register_fanout_operation::<LabelStatsFanoutCommand>()?;
-    register_fanout_operation::<CardFanoutCommand>()?;
-    register_fanout_operation::<LabelSearchFanoutCommand>()?;
-    register_fanout_operation::<MDelFanoutCommand>()?;
-    register_fanout_operation::<MGetFanoutCommand>()?;
-    register_fanout_operation::<MRangeFanoutCommand>()?;
-    register_fanout_operation::<QueryIndexFanoutCommand>()?;
-    register_fanout_operation::<QueryLabelsFanoutCommand>()?;
-    register_fanout_operation::<StringPoolStatsFanoutCommand>()?;
-    register_fanout_operation::<IndexMemoryFanoutCommand>()?;
-    register_fanout_operation::<MetricsFanoutCommand>()?;
-    register_fanout_operation::<ClearQueryCacheFanoutCommand>()?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
