@@ -65,3 +65,5 @@ impl FanoutClientCommand for ClearQueryCacheFanoutCommand {
         Status::Ok
     }
 }
+
+crate::fanout::fanout_operation!(CLEAR_QUERY_CACHE_FANOUT, ClearQueryCacheFanoutCommand);

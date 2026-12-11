@@ -131,7 +131,8 @@ mod tests {
     /// Every operation the module sends, by wire name: a peer answers only the names it has
     /// registered. Kept apart from the declarations, so that one left out or dropped fails here
     /// rather than on a peer; a renamed one also fails, as it would against an older peer.
-    const EXPECTED_OPERATIONS: [&str; 12] = [
+    const EXPECTED_OPERATIONS: [&str; 18] = [
+        "cmd::clear_query_cache",
         "cmd:card",
         "cmd:debug_metrics",
         "cmd:index_memory",
@@ -144,6 +145,11 @@ mod tests {
         "cmd:mrange",
         "cmd:query_labels",
         "cmd:string_pool_stats",
+        "label-profile",
+        "query",
+        "query-aggregation",
+        "query-grid",
+        "query-range",
     ];
 
     #[test]

@@ -162,6 +162,8 @@ impl FanoutCommand for LabelProfileFanoutCommand {
     }
 }
 
+crate::fanout::fanout_operation!(LABEL_PROFILE_FANOUT, LabelProfileFanoutCommand);
+
 #[cfg(test)]
 mod tests {
     use super::*;

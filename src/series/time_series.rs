@@ -1767,6 +1767,50 @@ pub struct RangeSnapshot {
 }
 
 impl RangeSnapshot {
+    /// Whether no chunk overlaps the range: the series has nothing in it to decode.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// What taking this snapshot copied: each chunk's encoded bytes plus its
+    /// own struct, a stand-in for the allocation the copy made for it.
+    pub fn copied_bytes(&self) -> usize {
+        chunk_copy_bytes(&self.chunks)
+    }
+
+    /// A lower bound on the samples [`Self::get_range`] yields, without
+    /// decoding: those of the chunks lying wholly inside `[start, end]`. A
+    /// boundary chunk counts nothing, since any of its samples may fall
+    /// outside, so a read can be refused on this count but never wrongly.
+    pub fn min_samples(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| c.first_timestamp() >= self.start && c.last_timestamp() <= self.end)
+            .map(|c| c.len())
+            .sum()
+    }
+
+    /// The decoded samples in `[start, end]`, ascending. Equivalent to
+    /// [`TimeSeries::get_range`] over the same range at snapshot time.
+    pub fn get_range(&self) -> Vec<Sample> {
+        let capacity = self
+            .chunks
+            .iter()
+            .map(|chunk| estimate_range_len(chunk, self.start, self.end))
+            .sum();
+        let mut samples = Vec::with_capacity(capacity);
+        samples.extend(self.range_iter());
+        samples
+    }
+
+    /// The samples in `[start, end]`, ascending, decoded on demand. Equivalent
+    /// to [`TimeSeries::range_iter`] over the same range at snapshot time.
+    pub fn range_iter(&self) -> impl Iterator<Item = Sample> + '_ {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.range_iter(self.start, self.end))
+    }
+
     /// Samples in the copied chunks — an upper bound on the range's samples,
     /// since the edge chunks may reach past it.
     pub fn estimated_samples(&self) -> usize {

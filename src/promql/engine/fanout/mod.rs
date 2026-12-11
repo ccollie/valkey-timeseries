@@ -21,7 +21,7 @@ pub(in crate::promql) use type_conversions::{
 use valkey_module::{ValkeyError, ValkeyResult};
 
 use crate::error_consts;
-use crate::fanout::{ErrorKind, FanoutContext, FanoutError, NodeInfo, register_fanout_operation};
+use crate::fanout::{ErrorKind, FanoutContext, FanoutError, NodeInfo};
 use crate::labels::filters::SeriesSelector;
 use crate::promql::QueryError;
 use crate::promql::deadline::Deadline;
@@ -155,15 +155,6 @@ fn too_many_samples_from_message(message: &str) -> Option<QueryError> {
         loaded: loaded.parse().ok()?,
         limit: limit.parse().ok()?,
     })
-}
-
-pub(crate) fn register_fanout_commands() -> ValkeyResult<()> {
-    register_fanout_operation::<InstantVectorSelectorFanoutCommand>()?;
-    register_fanout_operation::<RangeVectorSelectorFanoutCommand>()?;
-    register_fanout_operation::<AggregationFanoutCommand>()?;
-    register_fanout_operation::<GridFanoutCommand>()?;
-    register_fanout_operation::<LabelProfileFanoutCommand>()?;
-    Ok(())
 }
 
 #[cfg(test)]
