@@ -5,14 +5,15 @@ TIMEOUT firing was only exercised for AUTOFORECAST, TREND, DECOMPOSE and PERIODS
 a 1 ms deadline on work that takes far longer, so getting the timeout error at all shows the reply
 did not wait for the job, whatever the speed of the machine.
 """
-from contextlib import contextmanager
-
 import pytest
 from valkey import ResponseError
 
 from common import wait_for_analysis_pool_idle
 from data_helpers import create_large_seasonal_series, create_linear_series
-from valkey_timeseries_test_case import ValkeyTimeSeriesTestCaseBase
+from valkey_timeseries_test_case import (
+    ValkeyTimeSeriesTestCaseBase,
+    ValkeyTimeSeriesTestCaseDebugMode,
+)
 from valkeytestframework.conftest import resource_port_tracker
 
 TIMED_OUT = "timed out before the result was ready"
@@ -53,31 +54,24 @@ class TestAnalysisDeadlines(ValkeyTimeSeriesTestCaseBase):
             self.client.execute_command("CONFIG", "SET", HORIZON_CONFIG, default)
 
 
-class SlowlogMixin:
-    """The slowlog as a probe for what ran on the main thread.
+class LanePlacementMixin:
+    """Tells whether a command's work ran on the analysis lane or on the main thread.
 
-    It records only the time a command holds the main thread, so work forced inline (Lua cannot
-    block) shows up in it and work handed to the pool does not. A deadline cannot play that
-    part for work of a few ms: a 1 ms one is processed too coarsely to beat it.
+    An armed panic fails the next job on the lane and nothing else: a command that goes there
+    answers with an internal error, and one that runs inline answers as usual and leaves it
+    armed. That does not depend on how long anything takes. The slowlog cannot tell the two
+    apart: a blocked command is charged for the time its job ran on the lane.
     """
 
-    SLOWLOG_CONFIG = "slowlog-log-slower-than"
-
-    @contextmanager
-    def slowlog_threshold(self, micros):
-        previous = self.client.execute_command("CONFIG", "GET", self.SLOWLOG_CONFIG)[1]
-        self.client.execute_command("CONFIG", "SET", self.SLOWLOG_CONFIG, micros)
-        try:
-            yield
-        finally:
-            self.client.execute_command("CONFIG", "SET", self.SLOWLOG_CONFIG, previous)
-
-    def slowlogged(self, name):
-        entries = self.client.slowlog_get(128)
-        return [e for e in entries if e["command"].lower().startswith(name)]
+    def assert_only_the_last_runs_on_the_lane(self, inline, background):
+        self.arm_analysis_job_panic(self.client)
+        for argv in inline:
+            assert self.client.execute_command(*argv), argv
+        with pytest.raises(ResponseError, match="internal error"):
+            self.client.execute_command(*background)
 
 
-class TestTrendInlineThreshold(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
+class TestTrendInlineThreshold(LanePlacementMixin, ValkeyTimeSeriesTestCaseDebugMode):
     """TS.TREND leaves the main thread past about 1 ms of work, not 20 ms.
 
     The default fit costs about 0.4 ms plus 2.4 us a sample, so it runs inline only up to 400
@@ -85,20 +79,16 @@ class TestTrendInlineThreshold(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
     """
 
     def test_range_between_the_old_and_new_threshold_stays_off_the_main_thread(self):
+        create_large_seasonal_series(self.client, "small", count=400)
         create_large_seasonal_series(self.client, "s", count=2000)
-        with self.slowlog_threshold(1000):
-            # Control: the same fit run inline holds the main thread for several ms, so the
-            # slowlog sees it. Without this the absence below would prove nothing.
-            self.client.execute_command("SLOWLOG", "RESET")
-            self.client.execute_command(
-                "EVAL", "return redis.call('TS.TREND', 's', '-', '+')", 0
-            )
-            assert self.slowlogged(b"eval"), "an inline fit of 2,000 samples should be slow"
-
-            self.client.execute_command("SLOWLOG", "RESET")
-            self.client.execute_command("TS.TREND", "s", "-", "+")
-            assert not self.slowlogged(b"ts.trend")
-            wait_for_analysis_pool_idle(self.client)
+        self.assert_only_the_last_runs_on_the_lane(
+            inline=[
+                ["TS.TREND", "small", "-", "+"],
+                # A script cannot block its client, so the same fit runs inline there.
+                ["EVAL", "return redis.call('TS.TREND', 's', '-', '+')", 0],
+            ],
+            background=["TS.TREND", "s", "-", "+"],
+        )
 
     def test_the_same_range_answers_with_the_fit(self):
         create_large_seasonal_series(self.client, "s", count=2000)
@@ -111,7 +101,7 @@ class TestTrendInlineThreshold(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
         assert self.client.execute_command("TS.TREND", "s", "-", "+", "TIMEOUT", 1)
 
 
-class TestStationarityLagsRouting(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
+class TestStationarityLagsRouting(LanePlacementMixin, ValkeyTimeSeriesTestCaseDebugMode):
     """TS.STATIONARITY counts the lags it runs in its work, not just the samples.
 
     ADF's lag search refits its regression at every lag, so its cost is cubic in the lags:
@@ -124,18 +114,17 @@ class TestStationarityLagsRouting(SlowlogMixin, ValkeyTimeSeriesTestCaseBase):
 
     def test_many_lags_over_a_range_that_used_to_be_inline_go_to_the_pool(self):
         create_large_seasonal_series(self.client, "s", count=self.COUNT)
-        argv = ["TS.STATIONARITY", "s", "-", "+", "TEST", "adf", "LAGS", 100]
-        with self.slowlog_threshold(20_000):
-            # Control: forced inline it holds the main thread for ~0.6 s, so the slowlog
-            # sees it. Without this the absence below would prove nothing.
-            self.client.execute_command("SLOWLOG", "RESET")
-            self.client.execute_command(
-                "EVAL", "return redis.call('TS.STATIONARITY','s','-','+','TEST','adf','LAGS',100)", 0
-            )
-            assert self.slowlogged(b"eval"), "ADF with 100 lags over 3,000 samples is slow"
-
-            self.client.execute_command("SLOWLOG", "RESET")
-            result = self.client.execute_command(*argv)
-            assert not self.slowlogged(b"ts.stationarity")
-            wait_for_analysis_pool_idle(self.client)
+        default_lags = ["TS.STATIONARITY", "s", "-", "+", "TEST", "adf"]
+        many_lags = [*default_lags, "LAGS", 100]
+        self.assert_only_the_last_runs_on_the_lane(
+            inline=[
+                default_lags,
+                # A script cannot block its client, so the same test runs inline there.
+                ["EVAL",
+                 "return redis.call('TS.STATIONARITY','s','-','+','TEST','adf','LAGS',100)", 0],
+            ],
+            background=many_lags,
+        )
+        # The panic is spent, so the same call now answers from the lane.
+        result = self.client.execute_command(*many_lags)
         assert dict(zip(result[::2], result[1::2]))[b"test"] == b"adf"
