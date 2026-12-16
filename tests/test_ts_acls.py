@@ -360,6 +360,7 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         ('read', ['TS.PERIODS', '@:a', '-', '+']),
         ('read', ['TS.DECOMPOSE', '@:a', '-', '+', 'SEASONALITY', 2]),
         ('read', ['TS.BACKTEST', '@:a', '-', '+', 'MODELS', 'SES', 'HORIZON', 1, 'INITIAL_WINDOW', 5]),
+        ('read+write', ['TS.SANITIZE', '@:a', '-', '+']),
         # Without STORE these only read; test_ts_store_acls.py covers the destination.
         # A fixed range: TS.INCRBY above has added a sample at the current time.
         ('read', ['TS.FILLGAPS', '@:a', 1000, 2000, 'FREQUENCY', 100]),
@@ -440,15 +441,25 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
                 client.execute_command('EVAL', 'return redis.call(unpack(ARGV))', 0, *argv)
         assert self._keyspace() == before
 
-    @pytest.mark.parametrize('store', [[], ['STORE', 'rw:out']], ids=['in_place', 'store'])
-    def test_sanitize_refuses_a_source_the_caller_may_not_write(self, store):
-        """TS.SANITIZE rewrites its source and leaves the check on it to the server as well."""
+    def test_sanitize_key_spec_declares_read_and_write(self):
+        """The source's samples are returned as well as rewritten, so the spec declares both."""
+        keys = self.client.execute_command(
+            'COMMAND GETKEYSANDFLAGS', 'TS.SANITIZE', 'src', '-', '+', 'STORE', 'dst')
+        assert [entry[0] for entry in keys] == [b'src', b'dst']
+        flags = [{bytes(flag).lower() for flag in entry[1]} for entry in keys]
+        assert flags == [{b'rw', b'access', b'update'}, {b'rw', b'update'}]
+
+    def test_sanitize_store_needs_read_and_write_access_to_the_source(self):
+        """STORE copies the source's samples to a key the caller owns, so a caller who may write
+        the source but not read it must not be able to run it."""
         client = self._key_spec_user()
         before = self._keyspace()
-        for prefix in ('r', 'none'):
+        for prefix in ('r', 'w', 'none'):
             with pytest.raises(ResponseError, match="No permissions to access a key"):
-                client.execute_command('TS.SANITIZE', f'{prefix}:a', '-', '+', *store)
+                client.execute_command('TS.SANITIZE', f'{prefix}:a', '-', '+', 'STORE', 'rw:out')
         assert self._keyspace() == before
+        # A destination needs write access only.
+        assert client.execute_command('TS.SANITIZE', 'rw:a', '-', '+', 'STORE', 'w:out') == 10
 
     @pytest.mark.parametrize('command', ['TS.NRANGE', 'TS.NREVRANGE'])
     @pytest.mark.parametrize('numkeys', ['02', '+2', ' 2', '2 ', '2.0', '0x2', '-2', '0', '99', 'x'])

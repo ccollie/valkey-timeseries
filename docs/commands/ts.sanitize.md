@@ -191,6 +191,10 @@ destination is still emptied (it holds exactly the sanitized samples, which is n
 - `TSDB: unknown argument '<arg>'` — an unrecognized or out-of-order argument follows the
   recognized ones.
 
+## Permissions
+
+Requires read and write permission on the source key, and write permission on the `STORE` destination. Read permission is needed because the source's samples are returned, or copied to the destination, as well as rewritten.
+
 ## Examples
 
 ### Default policy (DROP)

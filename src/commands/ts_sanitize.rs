@@ -49,6 +49,9 @@ acl_categories!(TS_SANITIZE, "ts.sanitize", "write timeseries");
 /// first. Returns the number of samples written.
 ///
 /// Without STORE, returns the sanitized samples as `[timestamp, value]` pairs.
+///
+/// The user must have read and write permission on the source key: its samples are returned, or
+/// copied to the destination, as well as rewritten.
 #[valkey_module_macros::command({
     name: "ts.sanitize",
     flags: [Write, DenyOOM, GetkeysApi],
@@ -58,8 +61,8 @@ acl_categories!(TS_SANITIZE, "ts.sanitize", "write timeseries");
     arity: -4,
     key_spec: [
         {
-            notes: "The sanitized samples are written back to the source series.",
-            flags: [ReadWrite, Update],
+            notes: "The sanitized samples are returned and written back to the source series.",
+            flags: [ReadWrite, Access, Update],
             begin_search: Index({ index: 1 }),
             find_keys: Range({ last_key: 0, steps: 1, limit: 0 })
         },
@@ -87,7 +90,8 @@ pub fn ts_sanitize_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let date_range = parse_timestamp_range(&mut args)?;
 
     // Get a mutable reference to the series (must exist). No module-side ACL check: the key
-    // spec covers `key` (see TS.ADD).
+    // spec covers `key` (see TS.ADD). It declares `Access` as well as `Update`, because the
+    // source's samples reach the caller.
     let mut series = get_timeseries_mut(ctx, &key, None)?;
     let (start_ts, end_ts) = date_range.get_series_range(&series, None, false);
 
