@@ -10,9 +10,7 @@ use crate::error_consts;
 use crate::series::get_timeseries;
 use std::collections::BTreeSet;
 use std::time::Duration;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 const MAX_FILLGAPS_GRID_POINTS: i128 = 100_000;
 
@@ -82,8 +80,9 @@ pub fn ts_fillgaps_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let key = args.next_arg()?;
     let date_range = parse_timestamp_range(&mut args)?;
     // Get the series (must exist)
-    // Read-only: the source is never written (a STORE destination must be another key).
-    let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
+    // Read-only: the source is never written (a STORE destination must be another key). No
+    // module-side ACL check: the key spec covers `key` (see TS.RANGE).
+    let series = get_timeseries(ctx, &key, None)?;
 
     let (start_ts, end_ts) = date_range.get_series_range(&series, None, false);
 

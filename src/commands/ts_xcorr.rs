@@ -10,9 +10,7 @@ use crate::join::{JoinInputs, JoinOptions, JoinResultType};
 use crate::series::get_timeseries;
 use anofox_forecast::simd;
 use itertools::EitherOrBoth;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_XCORR, "ts.xcorr", "read timeseries");
 /// ```text
@@ -94,9 +92,10 @@ pub fn ts_xcorr_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         }
     }
 
-    // Both series must exist; `get_timeseries` reports a missing key as an error.
-    let left_series = get_timeseries(ctx, &key1, Some(AclPermissions::ACCESS))?;
-    let right_series = get_timeseries(ctx, &key2, Some(AclPermissions::ACCESS))?;
+    // Both series must exist; `get_timeseries` reports a missing key as an error. No module-side
+    // ACL check: the key spec covers both keys (see TS.RANGE).
+    let left_series = get_timeseries(ctx, &key1, None)?;
+    let right_series = get_timeseries(ctx, &key2, None)?;
 
     let options = JoinOptions {
         date_range,

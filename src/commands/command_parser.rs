@@ -31,7 +31,7 @@ use std::fmt::Display;
 use std::iter::{Peekable, Skip};
 use std::time::Duration;
 use std::vec::IntoIter;
-use valkey_module::{AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString};
 
 pub const MAX_TS_VALUES_FILTER: usize = 128;
 
@@ -327,13 +327,16 @@ pub fn parse_timestamp_range(args: &mut CommandArgIterator) -> ValkeyResult<Time
 /// 1. Key of the time series
 /// 2. Start timestamp
 /// 3. End timestamp
+///
+/// Checks no permissions: the key must be one the calling command's key spec declares with
+/// `Access`, so that the server has already checked it (see TS.RANGE).
 pub(super) fn parse_series_range_samples(
     ctx: &Context,
     args: &mut CommandArgIterator,
 ) -> ValkeyResult<Vec<Sample>> {
     let key = args.next_arg()?;
     let date_range = parse_timestamp_range(args)?;
-    let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
+    let series = get_timeseries(ctx, &key, None)?;
     let (start, end) = date_range.get_series_range(&series, None, false);
     read_series_range(&series, start, end)
 }

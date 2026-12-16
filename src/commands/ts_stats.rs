@@ -5,9 +5,7 @@ use crate::common::replies::statistic_value;
 use crate::series::get_timeseries;
 use std::collections::BTreeMap;
 use valkey_module::redisvalue::ValkeyValueKey;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_STATS, "ts.stats", "read timeseries");
 /// ```text
@@ -74,7 +72,8 @@ pub fn ts_stats_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
 
     reject_extra_args(&mut args)?;
 
-    let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
+    // No module-side ACL check: the key spec covers `key` (see TS.RANGE).
+    let series = get_timeseries(ctx, &key, None)?;
 
     let (start_ts, end_ts) = if let Some(ref dr) = date_range {
         dr.get_series_range(&series, None, false)

@@ -9,9 +9,7 @@ use crate::commands::parse_timestamp_range;
 use crate::common::replies::{reply_with_double, reply_with_map, reply_with_null, reply_with_str};
 use crate::series::get_timeseries;
 use anofox_forecast::features::Feature;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-};
+use valkey_module::{Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue};
 
 acl_categories!(TS_FEATURES, "ts.features", "read timeseries");
 /// ```text
@@ -121,8 +119,9 @@ pub fn ts_features_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         return Err(ValkeyError::Str("TSDB: no features to compute"));
     }
 
-    // Get the time series and extract sample values
-    let series = get_timeseries(ctx, &key, Some(AclPermissions::ACCESS))?;
+    // Get the time series and extract sample values. No module-side ACL check: the key spec
+    // covers `key` (see TS.RANGE).
+    let series = get_timeseries(ctx, &key, None)?;
 
     let (start, end) = date_range.get_series_range(&series, None, false);
     let samples = read_series_range(&series, start, end)?;

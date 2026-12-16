@@ -10,8 +10,7 @@ use crate::common::replies::reply_with_samples;
 use crate::error_consts;
 use crate::series::{TimeSeries, get_timeseries_mut};
 use valkey_module::{
-    AclPermissions, Context, NextArg, NotifyEvent, ValkeyError, ValkeyResult, ValkeyString,
-    ValkeyValue,
+    Context, NextArg, NotifyEvent, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
 };
 
 acl_categories!(TS_SANITIZE, "ts.sanitize", "write timeseries");
@@ -87,8 +86,9 @@ pub fn ts_sanitize_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     let key = args.next_arg()?;
     let date_range = parse_timestamp_range(&mut args)?;
 
-    // Get a mutable reference to the series (must exist, need UPDATE permission)
-    let mut series = get_timeseries_mut(ctx, &key, Some(AclPermissions::UPDATE))?;
+    // Get a mutable reference to the series (must exist). No module-side ACL check: the key
+    // spec covers `key` (see TS.ADD).
+    let mut series = get_timeseries_mut(ctx, &key, None)?;
     let (start_ts, end_ts) = date_range.get_series_range(&series, None, false);
 
     // Get existing samples in the range

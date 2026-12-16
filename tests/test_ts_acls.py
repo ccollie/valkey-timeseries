@@ -351,6 +351,21 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
         ('read', ['TS.NRANGE', 2, '@:a', 'r:b', '-', '+']),
         ('read', ['TS.NREVRANGE', 2, 'r:a', '@:b', '-', '+']),
         ('read', ['TS.NREVRANGE', 2, '@:a', 'r:b', '-', '+']),
+        ('read', ['TS.STATS', '@:a']),
+        ('read', ['TS.FEATURES', '@:a', '-', '+', 'FEATURE', 'mean']),
+        ('read', ['TS.XCORR', 'r:a', '@:b', '-', '+', 2]),
+        ('read', ['TS.XCORR', '@:a', 'r:b', '-', '+', 2]),
+        ('read', ['TS.AUTOCORRELATION', '@:a', '-', '+', 1]),
+        ('read', ['TS.STATIONARITY', '@:a', '-', '+']),
+        ('read', ['TS.PERIODS', '@:a', '-', '+']),
+        ('read', ['TS.DECOMPOSE', '@:a', '-', '+', 'SEASONALITY', 2]),
+        ('read', ['TS.BACKTEST', '@:a', '-', '+', 'MODELS', 'SES', 'HORIZON', 1, 'INITIAL_WINDOW', 5]),
+        # Without STORE these only read; test_ts_store_acls.py covers the destination.
+        # A fixed range: TS.INCRBY above has added a sample at the current time.
+        ('read', ['TS.FILLGAPS', '@:a', 1000, 2000, 'FREQUENCY', 100]),
+        ('read', ['TS.TREND', '@:a', '-', '+']),
+        ('read', ['TS.FORECAST', '@:a', '-', '+', 'MODELS', 'SES', 'HORIZON', 1]),
+        ('read', ['TS.AUTOFORECAST', '@:a', '-', '+', 'HORIZON', 1, 'MODELS', 'ETS']),
     ]
 
     def _key_spec_user(self):
@@ -423,6 +438,16 @@ class TestTimeSeriesACL(ValkeyTimeSeriesTestCaseBase):
                 client.execute_command('EXEC')
             with pytest.raises(ResponseError, match=denied):
                 client.execute_command('EVAL', 'return redis.call(unpack(ARGV))', 0, *argv)
+        assert self._keyspace() == before
+
+    @pytest.mark.parametrize('store', [[], ['STORE', 'rw:out']], ids=['in_place', 'store'])
+    def test_sanitize_refuses_a_source_the_caller_may_not_write(self, store):
+        """TS.SANITIZE rewrites its source and leaves the check on it to the server as well."""
+        client = self._key_spec_user()
+        before = self._keyspace()
+        for prefix in ('r', 'none'):
+            with pytest.raises(ResponseError, match="No permissions to access a key"):
+                client.execute_command('TS.SANITIZE', f'{prefix}:a', '-', '+', *store)
         assert self._keyspace() == before
 
     @pytest.mark.parametrize('command', ['TS.NRANGE', 'TS.NREVRANGE'])
