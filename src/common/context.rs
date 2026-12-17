@@ -204,6 +204,10 @@ impl BatchBoundary for ClientYielder<'_> {
 /// **Main thread only.** Elsewhere a yield may release the GIL, and a guard held across that can
 /// dangle, so [`Self::from_config`] gives none to a fan-out share.
 ///
+/// **Never inside `MULTI` or a script.** The server asserts that no client command is processed
+/// while `EXEC` runs (`!server.in_exec` in `processCommand`), so a yield there aborts it as
+/// soon as another client sends anything.
+///
 /// The argument rests on the server's `allow-busy` set, which this module cannot enforce, so
 /// `ts-query-yield-interval-ms` ships at `0` (never yield), and raising it is an operator's
 /// decision. The server yields only once `busy-reply-threshold` (default 5 s) has passed.
@@ -214,10 +218,10 @@ pub struct ClientYielder<'a> {
 }
 
 impl<'a> ClientYielder<'a> {
-    /// A yielder for this command, or `None` when `ts-query-yield-interval-ms` is `0` or the
-    /// caller is not on the main thread. With `None` the caller makes no yield checks at all.
+    /// A yielder for this command, or `None` when `ts-query-yield-interval-ms` is `0`, the
+    /// caller is not on the main thread, or the command runs inside `MULTI` or a script. With `None` the caller makes no yield checks at all.
     pub fn from_config(ctx: &'a Context) -> Option<Self> {
-        if current_role() != ThreadRole::Main {
+        if current_role() != ThreadRole::Main || is_blocking_denied(ctx) {
             return None;
         }
         crate::config::query_yield_interval().map(|interval| Self {

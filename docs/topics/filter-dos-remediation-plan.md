@@ -387,9 +387,10 @@ after 2.1–2.7 are in and measured; `TS.MDEL` stays on the main thread (it muta
 > An earlier version of this work added its own offload behind `ts-query-offload-min-series`, with
 > a whole-series `TimeSeries::snapshot()`. Both were dropped in favor of the path above.
 >
-> **What still runs on the main thread**, where 2.8a is the only relief: a query inside `MULTI` or
-> a script, one a snapshot cannot answer (`is_snapshot_answerable`), and one that finds the lane
-> full. `TS.MDEL` stays there regardless, because it mutates the keyspace.
+> **What still runs on the main thread:** a query a snapshot cannot answer
+> (`is_snapshot_answerable`) and one that finds the lane full, where 2.8a is the only relief, and a
+> query inside `MULTI` or a script, which has none. 2.8a must not yield there: the server asserts
+> that no client command is processed during `EXEC`, and aborts. `TS.MDEL` stays there regardless, because it mutates the keyspace.
 
 ### 2.9 Cost-based pre-flight rejection (audit §5.4, optional)
 
