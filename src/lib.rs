@@ -153,6 +153,7 @@ compile_error!(
 );
 
 fn initialize(ctx: &Context, args: &[ValkeyString]) -> Status {
+    common::panic_barrier::install_panic_hook();
     init_croaring_allocator();
     // Before anything can fork: the save counters must be shared with the fork child.
     common::metrics::rdb::init();

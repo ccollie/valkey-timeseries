@@ -13,7 +13,7 @@
 //! migration's control commands down the replication stream), so a replica hides and publishes
 //! exactly like its primary.
 //!
-//! [`Postings::index_timeseries`]: crate::series::index::Postings::index_timeseries
+//! [`Postings::index_timeseries`]: Postings::index_timeseries
 use crate::common::logging::{log_debug, log_notice, log_warning};
 use crate::common::metrics::asm as metrics;
 use crate::common::module_options::{HANDLE_ATOMIC_SLOT_MIGRATION, declare_module_options};

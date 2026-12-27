@@ -7,6 +7,7 @@ use valkey_module::{RedisModuleIO, RedisModuleTypeMethods, logging, raw};
 
 use crate::common::logging::log_debug;
 use crate::common::metrics::rdb::LOAD_FAILURE;
+use crate::common::panic_barrier::guard;
 use crate::series::TimeSeries;
 use crate::series::defrag_series;
 use crate::series::index::persistence::{load_index_from_rdb, save_index_to_rdb};
@@ -94,9 +95,14 @@ pub fn is_flushing_in_process() -> bool {
     IS_FLUSHING.load(Ordering::Relaxed)
 }
 
+#[inline]
+fn _guard<F: FnOnce() -> T, T: Default>(label: &str, f: F) -> T {
+    guard(label, || Ok(f())).unwrap_or_default()
+}
+
 unsafe extern "C" fn rdb_save(rdb: *mut RedisModuleIO, value: *mut c_void) {
     let series = unsafe { &*value.cast::<TimeSeries>() };
-    rdb_save_series(series, rdb);
+    _guard("rdb_save", || rdb_save_series(series, rdb));
 }
 
 // The barrier in `rdb_load` only exists when panics unwind: with `panic = "abort"` a loader bug
@@ -120,19 +126,8 @@ unsafe extern "C" fn rdb_load(rdb: *mut RedisModuleIO, enc_ver: c_int) -> *mut c
     //   more.
     // - The default panic hook still prints the panic and its backtrace to stderr, before the
     //   load error below is logged. An operator sees both; that is intended.
-    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rdb_load_series(rdb, enc_ver)
-    }))
-    .unwrap_or_else(|panic| {
-        let what = panic
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        Err(valkey_module::ValkeyError::String(format!(
-            "series loader panicked: {what}"
-        )))
-    });
+    let loaded = guard("rdb_load", || rdb_load_series(rdb, enc_ver));
+
     match loaded {
         Ok(series) => Box::into_raw(Box::new(series)) as *mut std::ffi::c_void,
         Err(e) => {
@@ -153,7 +148,7 @@ unsafe extern "C" fn aux_save(rdb: *mut RedisModuleIO, when: c_int) {
     if when != REDISMODULE_AUX_BEFORE_RDB as c_int {
         return;
     }
-    save_index_to_rdb(rdb);
+    _guard("aux_save", || save_index_to_rdb(rdb));
 }
 
 /// Preloads the postings index from the RDB aux field. With `AUX_BEFORE_RDB` this runs before any
@@ -173,7 +168,7 @@ unsafe extern "C" fn aux_load(rdb: *mut RedisModuleIO, encver: c_int, when: c_in
         LOAD_FAILURE.fetch_add(1, Ordering::Relaxed);
         return raw::Status::Err as c_int;
     }
-    load_index_from_rdb(rdb)
+    guard("aux_load", || Ok(load_index_from_rdb(rdb))).unwrap_or(raw::Status::Err as c_int)
 }
 
 unsafe extern "C" fn mem_usage(value: *const c_void) -> usize {

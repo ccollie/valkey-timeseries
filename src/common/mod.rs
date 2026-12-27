@@ -12,6 +12,7 @@ pub mod logging;
 pub mod metrics;
 pub mod module_info;
 pub mod module_options;
+pub mod panic_barrier;
 pub mod pool;
 pub mod rdb;
 pub mod replies;

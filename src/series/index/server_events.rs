@@ -1,6 +1,7 @@
 //! This module subscribes to Valkey events to ensure secondary index consistency.
 //!
 use crate::common::context::{create_key_string, get_current_db, register_server_event_handler};
+use crate::common::panic_barrier::guard;
 use crate::common::sync::lock;
 use crate::series::index::asm::{reconcile_imports_after_load, register_asm_event_handler};
 use crate::series::index::persistence::{
@@ -145,46 +146,43 @@ pub(crate) fn generic_key_events_handler(
     event: &str,
     key: &[u8],
 ) {
-    hashify::fnc_map!(event.as_bytes(),
-        "loaded" => {
-            handle_key_loaded(ctx, key);
-        },
-        "move_from" => {
-            *lock(&MOVE_FROM_DB) = get_current_db(ctx);
-        },
-        "move_to" => {
-            let mut guard = lock(&MOVE_FROM_DB);
-            let old_db = *guard;
-            *guard = -1;
-            if old_db != -1 {
-                 handle_key_move(ctx, key, old_db);
+    let _ = guard("generic_key_events_handler", || {
+        match event {
+            "loaded" => handle_key_loaded(ctx, key),
+            "move_from" => *lock(&MOVE_FROM_DB) = get_current_db(ctx),
+            "move_to" => {
+                let mut guard = lock(&MOVE_FROM_DB);
+                let old_db = *guard;
+                *guard = -1;
+                if old_db != -1 {
+                    handle_key_move(ctx, key, old_db);
+                }
             }
-        },
-        "rename_from" => {
-            *lock(&RENAME_FROM_KEY) = key.to_vec();
-        },
-        "rename_to" => {
-            let mut old_key = lock(&RENAME_FROM_KEY);
-            if !old_key.is_empty() {
-                handle_key_rename(ctx, &old_key, key);
-                old_key.clear();
+            "rename_from" => *lock(&RENAME_FROM_KEY) = key.to_vec(),
+            "rename_to" => {
+                let mut old_key = lock(&RENAME_FROM_KEY);
+                if !old_key.is_empty() {
+                    handle_key_rename(ctx, &old_key, key);
+                    old_key.clear();
+                }
             }
-        },
-        "restore" => {
-            // A `RESTORE` (or `MIGRATE`'s receiving end), at runtime or replayed from an AOF's
-            // command tail: either way a key the preloaded index never saw, so it is indexed
-            // here, under a fresh id. Taking the `loaded` fast path inside an AOF's load window
-            // left it out of the index for good.
-            index_series_by_key(ctx, key);
-        },
-        "copy_to" => {
-            // The type `copy` callback cannot touch the index (it runs on the main thread with the
-            // GIL held). Index the freshly-copied destination key here, where we have a valid
-            // context with the destination db selected.
-            handle_key_copy(ctx, key);
-        },
-        _ => {}
-    );
+            "restore" => {
+                // A `RESTORE` (or `MIGRATE`'s receiving end), at runtime or replayed from an AOF's
+                // command tail: either way a key the preloaded index never saw, so it is indexed
+                // here, under a fresh id. Taking the `loaded` fast path inside an AOF's load window
+                // left it out of the index for good.
+                index_series_by_key(ctx, key);
+            }
+            "copy_to" => {
+                // The type `copy` callback cannot touch the index (it runs on the main thread with the
+                // GIL held). Index the freshly-copied destination key here, where we have a valid
+                // context with the destination db selected.
+                handle_key_copy(ctx, key);
+            }
+            _ => {}
+        }
+        Ok(())
+    });
 }
 
 /// Re-dispatch a server event to the `valkey-module` handlers this module's own subscription
@@ -221,30 +219,34 @@ unsafe extern "C" fn on_flush_event(
     sub_event: u64,
     data: *mut c_void,
 ) {
-    if sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_END {
-        let fi: &raw::RedisModuleFlushInfo = unsafe { &*(data as *mut raw::RedisModuleFlushInfo) };
+    let _ = guard("on_flush_event", || {
+        if sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_END {
+            let fi: &raw::RedisModuleFlushInfo =
+                unsafe { &*(data as *mut raw::RedisModuleFlushInfo) };
 
-        if fi.dbnum == -1 {
-            // FLUSHALL, and the implicit flush a replica performs on a full resync: every
-            // database is gone. The per-key `free`/`unlink` callbacks that would otherwise
-            // retire each series are deliberately skipped while a flush is in progress, so
-            // dropping the indexes here is the only thing that retires them — leaving this to
-            // clear the delayed-keys map alone left the whole index dangling, every id pointing
-            // at a key that no longer exists.
-            clear_all_timeseries_indexes();
+            if fi.dbnum == -1 {
+                // FLUSHALL, and the implicit flush a replica performs on a full resync: every
+                // database is gone. The per-key `free`/`unlink` callbacks that would otherwise
+                // retire each series are deliberately skipped while a flush is in progress, so
+                // dropping the indexes here is the only thing that retires them — leaving this to
+                // clear the delayed-keys map alone left the whole index dangling, every id pointing
+                // at a key that no longer exists.
+                clear_all_timeseries_indexes();
+            } else {
+                clear_timeseries_index(fi.dbnum);
+            }
+        };
+
+        // After the index work, so `IS_FLUSHING` stays set across it and is cleared only once the
+        // index agrees with the (now empty) keyspace.
+        let flush_sub_event = if sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_START {
+            FlushSubevent::Started
         } else {
-            clear_timeseries_index(fi.dbnum);
-        }
-    };
-
-    // After the index work, so `IS_FLUSHING` stays set across it and is cleared only once the
-    // index agrees with the (now empty) keyspace.
-    let flush_sub_event = if sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_START {
-        FlushSubevent::Started
-    } else {
-        FlushSubevent::Ended
-    };
-    dispatch_displaced_handlers(ctx, &FLUSH_SERVER_EVENTS_LIST, flush_sub_event);
+            FlushSubevent::Ended
+        };
+        dispatch_displaced_handlers(ctx, &FLUSH_SERVER_EVENTS_LIST, flush_sub_event);
+        Ok(())
+    });
 }
 
 unsafe extern "C" fn on_swap_db_event(
@@ -253,20 +255,23 @@ unsafe extern "C" fn on_swap_db_event(
     sub_event: u64,
     data: *mut c_void,
 ) {
-    if eid.id == raw::REDISMODULE_EVENT_SWAPDB {
-        let ei: &raw::RedisModuleSwapDbInfo =
-            unsafe { &*(data as *mut raw::RedisModuleSwapDbInfo) };
+    let _ = guard("on_swap_db_event", || {
+        if eid.id == raw::REDISMODULE_EVENT_SWAPDB {
+            let ei: &raw::RedisModuleSwapDbInfo =
+                unsafe { &*(data as *mut raw::RedisModuleSwapDbInfo) };
 
-        let from_db = ei.dbnum_first;
-        let to_db = ei.dbnum_second;
+            let from_db = ei.dbnum_first;
+            let to_db = ei.dbnum_second;
 
-        swap_timeseries_index_dbs(from_db, to_db);
-    }
+            swap_timeseries_index_dbs(from_db, to_db);
+        }
 
-    // This module has no `#[swapdb_event_handler]` today, so this list is empty and the call
-    // costs nothing — but see `dispatch_displaced_handlers`: without it, the first one added
-    // would silently never run.
-    dispatch_displaced_handlers(ctx, &SWAPDB_SERVER_EVENTS_LIST, sub_event);
+        // This module has no `#[swapdb_event_handler]` today, so this list is empty and the call
+        // costs nothing — but see `dispatch_displaced_handlers`: without it, the first one added
+        // would silently never run.
+        dispatch_displaced_handlers(ctx, &SWAPDB_SERVER_EVENTS_LIST, sub_event);
+        Ok(())
+    });
 }
 
 pub(crate) fn register_server_event_handlers(ctx: &Context) -> ValkeyResult<()> {
