@@ -351,7 +351,7 @@ impl NodeInfo {
             },
             role: NodeRole::Primary,
             location: NodeLocation::Remote,
-            healthy: true,
+            health: NodeHealth::Healthy,
         }
     }
 }

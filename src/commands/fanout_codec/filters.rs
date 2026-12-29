@@ -281,6 +281,13 @@ mod tests {
             "cmd:string_pool_stats",
             "cmd:index_memory",
             "cmd:debug_metrics",
+            "cmd::clear_query_cache",
+            // These send a PromQL selector, which has no `FILTER` text: see `promql.proto`.
+            "label-profile",
+            "query",
+            "query-aggregation",
+            "query-grid",
+            "query-range",
         ];
         let mut declared: Vec<_> = FANOUT_OPERATIONS.iter().map(|op| op().name()).collect();
         listed.sort_unstable();

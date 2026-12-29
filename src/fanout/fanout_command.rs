@@ -1267,6 +1267,8 @@ mod tests {
     /// part: it answers with a topology change, which the requester retries, not its result.
     #[test]
     fn a_read_that_straddles_an_ownership_change_is_refused() {
+        // It marks the cluster map stale, which the request-lifecycle tests count.
+        let _g = lock(&crate::fanout::cluster_rpc::FANOUT_LIFECYCLE_TEST_LOCK);
         let err = local_only::<SumAcrossMigration>(slot_ownership_generation())
             .expect_err("the read saw the ownership change");
         assert_eq!(err.kind, ErrorKind::ClusterMapMismatch);
@@ -1276,6 +1278,8 @@ mod tests {
     /// routed by a map that no longer holds here.
     #[test]
     fn a_change_since_the_fanout_began_refuses_the_local_read() {
+        // It marks the cluster map stale, which the request-lifecycle tests count.
+        let _g = lock(&crate::fanout::cluster_rpc::FANOUT_LIFECYCLE_TEST_LOCK);
         let before = slot_ownership_generation();
         crate::fanout::slot_ownership_changed();
         let err = local_only::<Sum>(before).expect_err("ownership changed since");

@@ -10,8 +10,7 @@ use crate::config::is_strict_rts_compat;
 use crate::error_consts;
 use crate::join::{AsOfJoinOptions, AsOfJoinStrategy, JoinOptions, JoinReducer, JoinType};
 use crate::labels::filters::{SelectorList, SeriesSelector};
-use crate::labels::{Label, MAX_LABELS_PER_SERIES};
-use crate::labels::{Label, MAX_LABELS_PER_SERIES, parse_series_selector, validate_query_regexes};
+use crate::labels::{Label, MAX_LABELS_PER_SERIES, validate_query_regexes};
 use crate::parser::number::parse_number;
 use crate::parser::{
     ParseError, metric_name::parse_metric_name as parse_metric, parse_nonnegative_duration_value,

@@ -389,139 +389,29 @@ pub struct EnvelopeError {
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
 }
+/// / One PromQL label matcher as the query has it: for a regex, `value` is the
+/// / pattern's source, never a compiled or decomposed form.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FilterListValue {
-    #[prost(string, repeated, tag = "1")]
-    pub values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct FilterPredicateValue {
-    #[prost(oneof = "filter_predicate_value::LabelValue", tags = "1, 2, 3")]
-    pub label_value: ::core::option::Option<filter_predicate_value::LabelValue>,
-}
-/// Nested message and enum types in `FilterPredicateValue`.
-pub mod filter_predicate_value {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum LabelValue {
-        #[prost(bool, tag = "1")]
-        Empty(bool),
-        #[prost(string, tag = "2")]
-        Single(::prost::alloc::string::String),
-        #[prost(message, tag = "3")]
-        List(super::FilterListValue),
-    }
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RegexFilterValue {
-    #[prost(string, tag = "1")]
-    pub regex: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub prefix: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub suffix: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct LabelFilter {
-    #[prost(string, tag = "1")]
-    pub label: ::prost::alloc::string::String,
-    #[prost(enumeration = "MatcherOpType", tag = "2")]
+pub struct LabelMatcher {
+    #[prost(enumeration = "MatcherOp", tag = "1")]
     pub op: i32,
-    #[prost(oneof = "label_filter::Matcher", tags = "3, 4")]
-    pub matcher: ::core::option::Option<label_filter::Matcher>,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub value: ::prost::alloc::string::String,
 }
-/// Nested message and enum types in `LabelFilter`.
-pub mod label_filter {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum Matcher {
-        #[prost(message, tag = "3")]
-        Value(super::FilterPredicateValue),
-        #[prost(message, tag = "4")]
-        Regex(super::RegexFilterValue),
-    }
-}
+/// / Matchers a series must all satisfy.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct FilterList {
+pub struct MatcherGroup {
     #[prost(message, repeated, tag = "1")]
-    pub matchers: ::prost::alloc::vec::Vec<LabelFilter>,
+    pub matchers: ::prost::alloc::vec::Vec<LabelMatcher>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct OrMatcherList {
-    #[prost(message, repeated, tag = "1")]
-    pub filters: ::prost::alloc::vec::Vec<FilterList>,
-}
+/// / A selector: the series that satisfy any one of the groups. A selector with
+/// / no group is corrupt, not "every series", and is refused.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SeriesSelector {
-    #[prost(oneof = "series_selector::Filters", tags = "1, 2")]
-    pub filters: ::core::option::Option<series_selector::Filters>,
-}
-/// Nested message and enum types in `SeriesSelector`.
-pub mod series_selector {
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Filters {
-        #[prost(message, tag = "1")]
-        AndFilters(super::FilterList),
-        #[prost(message, tag = "2")]
-        OrFilters(super::OrMatcherList),
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum MatcherOpType {
-    Unspecified = 0,
-    Equal = 1,
-    NotEqual = 2,
-    RegexEqual = 3,
-    RegexNotEqual = 4,
-    StartsWith = 5,
-    NotStartsWith = 6,
-    Contains = 7,
-    NotContains = 8,
-    MatchAll = 9,
-    MatchNone = 10,
-    HasLabel = 11,
-    LacksLabel = 12,
-}
-impl MatcherOpType {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "MATCHER_OP_TYPE_UNSPECIFIED",
-            Self::Equal => "MATCHER_OP_TYPE_EQUAL",
-            Self::NotEqual => "MATCHER_OP_TYPE_NOT_EQUAL",
-            Self::RegexEqual => "MATCHER_OP_TYPE_REGEX_EQUAL",
-            Self::RegexNotEqual => "MATCHER_OP_TYPE_REGEX_NOT_EQUAL",
-            Self::StartsWith => "MATCHER_OP_TYPE_STARTS_WITH",
-            Self::NotStartsWith => "MATCHER_OP_TYPE_NOT_STARTS_WITH",
-            Self::Contains => "MATCHER_OP_TYPE_CONTAINS",
-            Self::NotContains => "MATCHER_OP_TYPE_NOT_CONTAINS",
-            Self::MatchAll => "MATCHER_OP_TYPE_MATCH_ALL",
-            Self::MatchNone => "MATCHER_OP_TYPE_MATCH_NONE",
-            Self::HasLabel => "MATCHER_OP_TYPE_HAS_LABEL",
-            Self::LacksLabel => "MATCHER_OP_TYPE_LACKS_LABEL",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "MATCHER_OP_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
-            "MATCHER_OP_TYPE_EQUAL" => Some(Self::Equal),
-            "MATCHER_OP_TYPE_NOT_EQUAL" => Some(Self::NotEqual),
-            "MATCHER_OP_TYPE_REGEX_EQUAL" => Some(Self::RegexEqual),
-            "MATCHER_OP_TYPE_REGEX_NOT_EQUAL" => Some(Self::RegexNotEqual),
-            "MATCHER_OP_TYPE_STARTS_WITH" => Some(Self::StartsWith),
-            "MATCHER_OP_TYPE_NOT_STARTS_WITH" => Some(Self::NotStartsWith),
-            "MATCHER_OP_TYPE_CONTAINS" => Some(Self::Contains),
-            "MATCHER_OP_TYPE_NOT_CONTAINS" => Some(Self::NotContains),
-            "MATCHER_OP_TYPE_MATCH_ALL" => Some(Self::MatchAll),
-            "MATCHER_OP_TYPE_MATCH_NONE" => Some(Self::MatchNone),
-            "MATCHER_OP_TYPE_HAS_LABEL" => Some(Self::HasLabel),
-            "MATCHER_OP_TYPE_LACKS_LABEL" => Some(Self::LacksLabel),
-            _ => None,
-        }
-    }
+    #[prost(message, repeated, tag = "1")]
+    pub groups: ::prost::alloc::vec::Vec<MatcherGroup>,
 }
 /// / A single series value at a point in time.
 /// /
@@ -911,6 +801,42 @@ pub struct AggregationQueryResponse {
     #[prost(uint64, optional, tag = "4")]
     pub series_read: ::core::option::Option<u64>,
 }
+/// / How a matcher compares a label's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MatcherOp {
+    Unspecified = 0,
+    Equal = 1,
+    NotEqual = 2,
+    Regex = 3,
+    NotRegex = 4,
+}
+impl MatcherOp {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MATCHER_OP_UNSPECIFIED",
+            Self::Equal => "MATCHER_OP_EQUAL",
+            Self::NotEqual => "MATCHER_OP_NOT_EQUAL",
+            Self::Regex => "MATCHER_OP_REGEX",
+            Self::NotRegex => "MATCHER_OP_NOT_REGEX",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MATCHER_OP_UNSPECIFIED" => Some(Self::Unspecified),
+            "MATCHER_OP_EQUAL" => Some(Self::Equal),
+            "MATCHER_OP_NOT_EQUAL" => Some(Self::NotEqual),
+            "MATCHER_OP_REGEX" => Some(Self::Regex),
+            "MATCHER_OP_NOT_REGEX" => Some(Self::NotRegex),
+            _ => None,
+        }
+    }
+}
 /// / A PromQL aggregation operator. Mirrors
 /// / `crate::promql::exec::aggregations::AggregationKind`; QUANTILE has no
 /// / decomposable form and is never pushed down, so it is deliberately absent.
@@ -1112,7 +1038,7 @@ impl RollupKind {
         }
     }
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MultiGetRequest {
     #[prost(bool, tag = "1")]
     pub with_labels: bool,
@@ -1464,12 +1390,13 @@ pub struct CountResponse {
 pub struct ReducePartialState {
     #[prost(uint64, tag = "1")]
     pub count: u64,
-    #[prost(double, tag = "2")]
-    pub acc1: f64,
-    #[prost(double, tag = "3")]
-    pub acc2: f64,
-    #[prost(double, tag = "4")]
-    pub acc1_compensation: f64,
+    /// The accumulators are `optional` so `-0.0` is sent (see `Sample.value`).
+    #[prost(double, optional, tag = "2")]
+    pub acc1: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "3")]
+    pub acc2: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "5")]
+    pub acc1_compensation: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GroupPartialSeries {

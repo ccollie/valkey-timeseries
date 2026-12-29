@@ -5,8 +5,8 @@ use crate::commands::command_parser::LabelStatsOptions;
 use crate::commands::ts_labelstats::reply_with_postings_stats;
 use crate::common::acl::check_metadata_permissions;
 use crate::common::replies::ReplyContext;
-use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::compute_hash_tag_fanout_target;
+use crate::fanout::serialization::{Deserialized, Serialized};
 use crate::fanout::{
     FanoutClientCommand, FanoutCommandResult, FanoutContext, FanoutTarget, NodeInfo,
 };

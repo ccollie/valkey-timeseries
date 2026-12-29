@@ -20,7 +20,7 @@
 
 use crate::common::sync::lock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use valkey_module::Context;
 
 /// Something to stop when a blocked client disconnects, beyond what its work learns from the
@@ -37,7 +37,8 @@ pub(crate) trait DisconnectAction: Send {
 /// One blocked client's disconnect flag, and what to stop when it is set.
 #[derive(Default)]
 struct Entry {
-    disconnected: AtomicBool,
+    /// Shared, so work that takes a plain flag can hold it ([`Registration::flag`]).
+    disconnected: Arc<AtomicBool>,
     actions: Mutex<Vec<Box<dyn DisconnectAction>>>,
 }
 
@@ -110,6 +111,16 @@ impl Registration {
 
     pub(super) fn token(&self) -> CancelToken {
         CancelToken(self.0)
+    }
+
+    /// The flag itself, for work that takes one rather than a [`CancelToken`]. It stays
+    /// readable after the registration is gone.
+    pub(super) fn flag(&self) -> Arc<AtomicBool> {
+        REGISTRY
+            .pin()
+            .get(&self.0)
+            .map(|entry| Arc::clone(&entry.disconnected))
+            .unwrap_or_default()
     }
 }
 

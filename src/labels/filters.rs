@@ -225,7 +225,6 @@ pub struct RegexMatcher {
 }
 
 impl RegexMatcher {
-    pub(crate) fn new(regex: CompiledRegex, value: String) -> Self {
     /// Build a matcher from hints the caller already derived from `value`.
     pub(crate) fn with_hints(
         regex: CompiledRegex,

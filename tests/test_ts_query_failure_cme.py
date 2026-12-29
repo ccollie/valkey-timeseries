@@ -77,9 +77,20 @@ class TestQueryShardFailuresCME(ValkeyTimeSeriesClusterTestCaseDebugMode):
                 assert time.monotonic() - started < 2.5, query
         finally:
             sleeper.join()
-        # The shard is back: the same queries answer in full.
+        # The stall outlasted the node timeout, so the cluster may still flag the shard as failed,
+        # and a read is refused until the flag clears. Nothing else may go wrong meanwhile.
         coordinator = self.client_for_primary(0)
-        assert [rendered(coordinator.execute_command(*q)) for q in QUERIES] == full
+
+        def answers():
+            try:
+                return [rendered(coordinator.execute_command(*q)) for q in QUERIES]
+            except ResponseError as e:
+                assert "no reachable node" in str(e), e
+                return None
+
+        wait_for_true(lambda: answers() is not None, timeout=10)
+        # The shard is back: the same queries answer in full.
+        assert answers() == full
 
     def test_a_dead_primary_fails_queries_until_its_replica_takes_over(self):
         full = self.populate()

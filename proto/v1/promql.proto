@@ -15,12 +15,16 @@
 // selection and rollup) and aggregation evaluation.
 //
 // This is the same wire contract as the rest of `proto/v1/` — a PromQL
-// push-down *is* a fanout — so it shares the package, and with it `Label`,
-// `Sample` and `SeriesSelector`. It used to live at `src/promql/types.proto`
-// with its own package and its own copies of those three; the copies drifted
-// (`Sample` had its two field numbers the other way round) and the selector was
-// a strictly weaker matcher than the one in `filters.proto`, so both sides now
-// share one definition.
+// push-down *is* a fanout — so it shares the package, and with it `Label` and
+// `Sample`. It used to live at `src/promql/types.proto` with its own package and
+// its own copies of those; the copies drifted (`Sample` had its two field numbers
+// the other way round), so both sides now share one definition.
+//
+// The TS.* requests carry the client's `FILTER` text, which a shard parses with the
+// parser the coordinator ran. A PromQL selector has no such text of its own: the
+// optimizer adds and derives matchers. So `SeriesSelector` below carries the matchers
+// as the query has them, and each node, the coordinator included, builds its filter
+// from them with the same code.
 //
 // Nodes of different builds (a rolling upgrade) must never combine into a wrong
 // answer. A field that an older node would skip, and answer as if it were absent,
@@ -41,7 +45,34 @@ syntax = "proto3";
 package valkey_timeseries.fanout.v1;
 
 import "v1/common.proto";
-import "v1/filters.proto";
+
+/// How a matcher compares a label's value.
+enum MatcherOp {
+  MATCHER_OP_UNSPECIFIED = 0;
+  MATCHER_OP_EQUAL = 1;
+  MATCHER_OP_NOT_EQUAL = 2;
+  MATCHER_OP_REGEX = 3;
+  MATCHER_OP_NOT_REGEX = 4;
+}
+
+/// One PromQL label matcher as the query has it: for a regex, `value` is the
+/// pattern's source, never a compiled or decomposed form.
+message LabelMatcher {
+  MatcherOp op = 1;
+  string name = 2;
+  string value = 3;
+}
+
+/// Matchers a series must all satisfy.
+message MatcherGroup {
+  repeated LabelMatcher matchers = 1;
+}
+
+/// A selector: the series that satisfy any one of the groups. A selector with
+/// no group is corrupt, not "every series", and is refused.
+message SeriesSelector {
+  repeated MatcherGroup groups = 1;
+}
 
 /// A single series value at a point in time.
 ///

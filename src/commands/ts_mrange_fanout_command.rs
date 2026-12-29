@@ -1251,7 +1251,7 @@ mod tests {
         });
         let command = MRangeFanoutCommand::new(options.clone());
         assert!(command.pushdown_group);
-        assert!(command.generate_request().apply_group_reduce);
+        assert!(command.generate_request().message.apply_group_reduce);
 
         // Non-decomposable reducer: per-series buckets
         options.grouping = grouping_with(AggregationType::Increase);

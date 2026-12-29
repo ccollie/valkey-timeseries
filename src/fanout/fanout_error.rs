@@ -1,7 +1,6 @@
 use crate::commands::fanout_codec::EnvelopeError;
 use crate::error_consts;
 use crate::fanout::cluster_map::{NodeHealth, NodeInfo};
-use crate::fanout::NodeInfo;
 use prost::Message;
 use std::time::Duration;
 use valkey_module::{ValkeyError, ValkeyResult};
@@ -66,24 +65,25 @@ pub enum ErrorKind {
     /// attempt the read makes. Retryable. A peer too old to know this kind reports it as an
     /// invalid message.
     DatabaseSwapped = 13,
-    /// A node refused its share for exceeding a PromQL query limit (max series, max points
-    /// per series, max samples per query). Its own kind so the coordinator can surface the
-    /// node's message verbatim: the message names the limit and both numbers, which is the
-    /// whole point of the error, and the generic aggregate error would discard them. A peer
-    /// too old to know this kind reports it as an invalid message.
-    QueryLimit = 14,
 
     /// A node answered a liveness probe by saying it no longer tracks the request, and its
     /// share's answer never arrived. The share is gone, so waiting for it any longer is
     /// pointless. A peer too old to know this kind reports it as an invalid message.
     AnswerLost = 14,
 
+    /// A node refused its share for exceeding a PromQL query limit (max series, max points
+    /// per series, max samples per query). Its own kind so the coordinator can surface the
+    /// node's message verbatim: the message names the limit and both numbers, which is the
+    /// whole point of the error, and the generic aggregate error would discard them. A peer
+    /// too old to know this kind reports it as an invalid message.
+    QueryLimit = 15,
+
     Custom = 255,
 }
 
 impl ErrorKind {
     /// Every kind, in the order `TS._DEBUG METRICS fanout` reports `fanout_errors_<kind>_total`.
-    pub(crate) const ALL: [ErrorKind; 16] = [
+    pub(crate) const ALL: [ErrorKind; 17] = [
         ErrorKind::InvalidMessage,
         ErrorKind::NodeUnreachable,
         ErrorKind::Timeout,
@@ -122,8 +122,8 @@ impl ErrorKind {
             ErrorKind::Busy => 12,
             ErrorKind::DatabaseSwapped => 13,
             ErrorKind::AnswerLost => 14,
-            ErrorKind::Custom => 15,
-            ErrorKind::QueryLimit => 14,
+            ErrorKind::QueryLimit => 15,
+            ErrorKind::Custom => 16,
         }
     }
 
@@ -417,7 +417,7 @@ impl TryFrom<u8> for ErrorKind {
             12 => Ok(ErrorKind::Busy),
             13 => Ok(ErrorKind::DatabaseSwapped),
             14 => Ok(ErrorKind::AnswerLost),
-            14 => Ok(ErrorKind::QueryLimit),
+            15 => Ok(ErrorKind::QueryLimit),
             255 => Ok(ErrorKind::Custom),
             _ => {
                 let msg = format!("Invalid error kind: {value}");
@@ -753,7 +753,7 @@ mod tests {
     /// truncate onto a known kind: 2^32 + 4 is not `Permissions`.
     #[test]
     fn test_unknown_kind_keeps_message() {
-        for kind in [15, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
+        for kind in [16, 151, 254, 256, (1 << 32) + 4, u64::MAX] {
             let error = FanoutError::deserialize(&encode_raw_error(kind, b"text")).unwrap();
             assert_eq!(error.kind, ErrorKind::Custom, "kind {kind}");
             assert_eq!(error.message, "text");
@@ -995,8 +995,8 @@ mod tests {
         assert!(!ErrorKind::AnswerLost.is_client_visible());
         assert_eq!(ErrorKind::AnswerLost.metric_name(), "answer_lost");
         assert_eq!(ErrorKind::AnswerLost.metric_index(), 14);
-        assert_eq!(ErrorKind::Custom.metric_index(), 15);
-        assert_eq!(ErrorKind::ALL.len(), 16);
+        assert_eq!(ErrorKind::Custom.metric_index(), 16);
+        assert_eq!(ErrorKind::ALL.len(), 17);
     }
 
     #[test]
@@ -1039,7 +1039,7 @@ mod tests {
         assert_eq!(ErrorKind::Busy as u8, 12);
         assert_eq!(ErrorKind::DatabaseSwapped as u8, 13);
         assert_eq!(ErrorKind::AnswerLost as u8, 14);
-        assert_eq!(ErrorKind::QueryLimit as u8, 14);
+        assert_eq!(ErrorKind::QueryLimit as u8, 15);
         assert_eq!(ErrorKind::Custom as u8, 255);
     }
 

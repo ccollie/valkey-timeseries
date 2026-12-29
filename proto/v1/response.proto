@@ -36,9 +36,11 @@ message CountResponse {
 
 message ReducePartialState {
   uint64 count = 1;
-  double acc1 = 2;
-  double acc2 = 3;
-  double acc1_compensation = 4;
+  // The accumulators are `optional` so `-0.0` is sent (see `Sample.value`).
+  optional double acc1 = 2;
+  optional double acc2 = 3;
+  reserved 4;
+  optional double acc1_compensation = 5;
 }
 
 message GroupPartialSeries {

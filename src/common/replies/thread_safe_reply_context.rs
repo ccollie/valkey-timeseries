@@ -89,7 +89,6 @@ impl DisconnectWatch {
         }
     }
 
-    pub(crate) fn flag(&self) -> &Arc<AtomicBool> {
     /// Whether the client has disconnected.
     pub(crate) fn is_disconnected(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
@@ -153,6 +152,14 @@ impl BlockedClient {
         self.cancellation
             .as_ref()
             .map(Registration::token)
+            .unwrap_or_default()
+    }
+
+    /// [`Self::cancel_token`] as a shared flag.
+    fn disconnect_flag(&self) -> Arc<AtomicBool> {
+        self.cancellation
+            .as_ref()
+            .map(Registration::flag)
             .unwrap_or_default()
     }
 }
@@ -244,7 +251,12 @@ impl ThreadSafeReplyContext {
         }
     }
 
-    pub(crate) fn disconnected(&self) -> &Arc<AtomicBool> {
+    /// The flag set once the client has disconnected: the reply will not be read, so the work
+    /// can stop. For work that takes a shared flag rather than a [`CancelToken`].
+    pub(crate) fn disconnected(&self) -> Arc<AtomicBool> {
+        self.blocked_client.disconnect_flag()
+    }
+
     /// Reports the client's disconnect: the reply will not be read, so the work can stop.
     pub(crate) fn cancel_token(&self) -> CancelToken {
         self.blocked_client.cancel_token()

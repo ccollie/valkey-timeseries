@@ -16,7 +16,7 @@ pub(crate) mod promqltest;
 
 /// The PromQL push-down messages are part of the one fanout wire contract
 /// (`proto/v1/promql.proto`), so they land in the same generated module as the
-/// TS.* fanout types and share `Label`, `Sample` and `SeriesSelector` with them.
+/// TS.* fanout types and share `Label` and `Sample` with them.
 /// Re-exported here so the promql-side imports stay short.
 pub(crate) use crate::commands::fanout_codec::generated;
 

@@ -21,8 +21,10 @@ use crate::promql::generated::{
     AggregationGrouping as ProtoAggregationGrouping, AggregationKind as ProtoAggregationKind,
     AggregationOperation as ProtoAggregationOperation,
     AggregationPartialState as ProtoAggregationPartialState, GroupPartial as ProtoGroupPartial,
-    RangeQueryResponse as ProtoRangeQueryResponse, RangeSample as ProtoRangeSample,
-    RollupKind as ProtoRollupKind, SeriesSelector as ProtoSeriesSelector,
+    LabelMatcher as ProtoLabelMatcher, MatcherGroup as ProtoMatcherGroup,
+    MatcherOp as ProtoMatcherOp, RangeQueryResponse as ProtoRangeQueryResponse,
+    RangeSample as ProtoRangeSample, RollupKind as ProtoRollupKind,
+    SeriesSelector as ProtoSeriesSelector,
 };
 use crate::promql::hashers::FingerprintHashSet;
 use crate::series::chunks::{
@@ -213,12 +215,39 @@ impl From<&Matcher> for LabelFilter {
 }
 
 fn matcher_predicate(matcher: &Matcher) -> PredicateMatch {
-    let value = &matcher.value;
-    match &matcher.op {
-        PromMatchOp::Equal => PredicateMatch::Equal(literal_value(value)),
-        PromMatchOp::NotEqual => PredicateMatch::NotEqual(literal_value(value)),
-        PromMatchOp::Re(_) => regex_predicate(value),
-        PromMatchOp::NotRe(_) => regex_predicate(value).inverse(),
+    // The module's compile cannot fail here:
+    // [`validate_query_regexes`](crate::labels::validate_query_regexes) refuses every query whose
+    // matchers it would refuse, before parsing. Should one get past it, the matcher selects
+    // nothing rather than panicking; for `!~` too, so not through the inverse.
+    predicate(wire_op(&matcher.op), &matcher.value).unwrap_or(PredicateMatch::MatchNone)
+}
+
+/// What a matcher selects, for the coordinator's own read and for a shard's alike.
+///
+/// PromQL regexes are fully anchored, so one that only alternates literals — every derived
+/// push-down filter ([`crate::promql::engine::label_profile`]) and most hand-written `a|b`
+/// selectors — is an equality over the list: resolved by one postings lookup per value rather
+/// than a regex run over every value of the label.
+fn predicate(op: ProtoMatcherOp, value: &str) -> ValkeyResult<PredicateMatch> {
+    Ok(match op {
+        ProtoMatcherOp::Equal => PredicateMatch::Equal(literal_value(value)),
+        ProtoMatcherOp::NotEqual => PredicateMatch::NotEqual(literal_value(value)),
+        ProtoMatcherOp::Regex => try_regex_predicate(value)?,
+        ProtoMatcherOp::NotRegex => try_regex_predicate(value)?.inverse(),
+        ProtoMatcherOp::Unspecified => {
+            return Err(ValkeyError::Str(
+                "TSDB: fan-out selector has an unknown matcher operator",
+            ));
+        }
+    })
+}
+
+fn wire_op(op: &PromMatchOp) -> ProtoMatcherOp {
+    match op {
+        PromMatchOp::Equal => ProtoMatcherOp::Equal,
+        PromMatchOp::NotEqual => ProtoMatcherOp::NotEqual,
+        PromMatchOp::Re(_) => ProtoMatcherOp::Regex,
+        PromMatchOp::NotRe(_) => ProtoMatcherOp::NotRegex,
     }
 }
 
@@ -228,20 +257,6 @@ fn literal_value(value: &str) -> PredicateValue {
     } else {
         PredicateValue::String(value.to_string())
     }
-}
-
-/// The `=~` predicate for `value`. PromQL regexes are fully anchored, so one
-/// that only alternates literals — every derived push-down filter
-/// ([`crate::promql::engine::label_profile`]) and most hand-written `a|b`
-/// selectors — is an equality over the list: resolved by one postings lookup
-/// per value rather than a regex run over every value of the label.
-///
-/// The module's compile cannot fail here:
-/// [`validate_query_regexes`](crate::labels::validate_query_regexes) refuses every query whose
-/// matchers it would refuse, before parsing. Should one get past it, the matcher selects
-/// nothing rather than panicking.
-fn regex_predicate(value: &str) -> PredicateMatch {
-    try_regex_predicate(value).unwrap_or(PredicateMatch::MatchNone)
 }
 
 /// Through [`normalize_selector`], the conversion the query path reads with,
@@ -277,22 +292,62 @@ impl From<&Matchers> for SeriesSelector {
     }
 }
 
-// A PromQL selector reaches the wire the same way a TS.* one does: through the
-// local `SeriesSelector`, then through the `filters.proto` encoding. PromQL used
-// to carry its own four-operator `LabelMatcher` message; the shared one is a
-// superset of it, and going through a single encoder is what keeps the two
-// halves of the contract from drifting apart again.
+// A PromQL selector crosses the wire as the query's matchers, a regex as its source, and the
+// shard turns them into filters with the `predicate` the coordinator's own read uses.
 impl From<&Matchers> for ProtoSeriesSelector {
     fn from(matchers: &Matchers) -> Self {
-        (&SeriesSelector::from(matchers)).into()
+        let group = |matchers: &Vec<Matcher>| ProtoMatcherGroup {
+            matchers: matchers.iter().map(ProtoLabelMatcher::from).collect(),
+        };
+        // The precedence `SeriesSelector::from(&Matchers)` gives the two lists.
+        let groups = if matchers.matchers.is_empty() {
+            matchers.or_matchers.iter().map(group).collect()
+        } else {
+            vec![group(&matchers.matchers)]
+        };
+        ProtoSeriesSelector { groups }
     }
 }
 
-impl From<&VectorSelector> for ProtoSeriesSelector {
-    fn from(vs: &VectorSelector) -> Self {
-        (&SeriesSelector::from(vs)).into()
+impl From<&Matcher> for ProtoLabelMatcher {
+    fn from(matcher: &Matcher) -> Self {
+        ProtoLabelMatcher {
+            op: wire_op(&matcher.op).into(),
+            name: matcher.name.clone(),
+            value: matcher.value.clone(),
+        }
     }
 }
+
+/// Refuses what a peer cannot have meant: no group, a group with no matcher (either would read
+/// as "every series"), an operator this node does not know, and a regex it cannot compile.
+impl TryFrom<&ProtoSeriesSelector> for SeriesSelector {
+    type Error = ValkeyError;
+
+    fn try_from(selector: &ProtoSeriesSelector) -> Result<Self, Self::Error> {
+        let mut groups = OrFiltersList::default();
+        for group in &selector.groups {
+            let mut filters = FilterList::default();
+            for matcher in &group.matchers {
+                filters.push(LabelFilter {
+                    label: matcher.name.clone(),
+                    matcher: predicate(matcher.op(), &matcher.value)?,
+                });
+            }
+            if filters.is_empty() {
+                return Err(ValkeyError::Str(EMPTY_WIRE_SELECTOR));
+            }
+            groups.push(filters);
+        }
+        match groups.len() {
+            0 => Err(ValkeyError::Str(EMPTY_WIRE_SELECTOR)),
+            1 => Ok(SeriesSelector::And(groups.remove(0))),
+            _ => Ok(SeriesSelector::Or(groups)),
+        }
+    }
+}
+
+const EMPTY_WIRE_SELECTOR: &str = "TSDB: fan-out selector has no matchers";
 
 // ── Aggregation push-down ──────────────────────────────────────────────────
 // Wire conversions for `AggregationFanoutCommand`: the operator, its grouping
@@ -884,12 +939,10 @@ mod tests {
         assert!(empty.samples.is_empty());
     }
 
-    /// A PromQL selector now rides the shared `filters.proto` encoding rather
-    /// than a four-operator message of its own. This pins the composition: what
-    /// the shard decodes has to be what the coordinator meant, for the regex and
-    /// negated forms as much as for plain equality.
+    /// What the shard decodes has to be what the coordinator meant, for the
+    /// regex and negated forms as much as for plain equality.
     #[test]
-    fn test_vector_selector_survives_the_shared_wire_encoding() {
+    fn test_vector_selector_survives_the_wire() {
         let vs = VectorSelector {
             name: Some("http_requests_total".to_string()),
             matchers: Matchers {
@@ -909,7 +962,7 @@ mod tests {
         };
 
         let expected = SeriesSelector::from(&vs);
-        let wire = ProtoSeriesSelector::from(&vs);
+        let wire = ProtoSeriesSelector::from(&normalize_selector(&vs));
         let decoded = SeriesSelector::try_from(&wire).expect("selector should decode");
 
         assert_eq!(decoded, expected);
@@ -925,6 +978,69 @@ mod tests {
                 assert!(!filters[3].matches("laptop"));
             }
             other => panic!("expected SeriesSelector::And, got {other:?}"),
+        }
+    }
+
+    /// Values the `FILTER` text parser would refuse or read otherwise cross as they are.
+    #[test]
+    fn test_selector_values_cross_the_wire_verbatim() {
+        for value in ["", "a\0b", "\"q\"", "\\", "(a,b)", "é\n"] {
+            for op in [PromMatchOp::Equal, PromMatchOp::NotEqual] {
+                let matchers = Matchers::new(vec![Matcher::new(op, "job", value)]);
+                let wire = ProtoSeriesSelector::from(&matchers);
+                assert_eq!(
+                    SeriesSelector::try_from(&wire).unwrap(),
+                    SeriesSelector::from(&matchers),
+                    "{value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_or_groups_survive_the_wire() {
+        let matchers = Matchers {
+            matchers: vec![],
+            or_matchers: vec![
+                vec![Matcher::new(PromMatchOp::Equal, "job", "api")],
+                vec![Matcher::new(PromMatchOp::NotEqual, "job", "worker")],
+            ],
+        };
+        let wire = ProtoSeriesSelector::from(&matchers);
+        assert_eq!(
+            SeriesSelector::try_from(&wire).unwrap(),
+            SeriesSelector::from(&matchers)
+        );
+    }
+
+    /// Each of these would otherwise select more than the coordinator asked for.
+    #[test]
+    fn test_corrupt_wire_selectors_are_refused() {
+        let matcher = |op: i32, value: &str| ProtoLabelMatcher {
+            op,
+            name: "job".into(),
+            value: value.into(),
+        };
+        let group = |matchers| ProtoMatcherGroup { matchers };
+        let good = || matcher(ProtoMatcherOp::Equal.into(), "api");
+        let refused = [
+            vec![],
+            vec![group(vec![])],
+            vec![group(vec![good()]), group(vec![])],
+            vec![group(vec![good(), matcher(0, "x")])],
+            vec![group(vec![good(), matcher(99, "x")])],
+            vec![group(vec![matcher(
+                ProtoMatcherOp::Regex.into(),
+                "[a-z]{3000}",
+            )])],
+            vec![group(vec![matcher(
+                ProtoMatcherOp::NotRegex.into(),
+                "[a-z]{3000}",
+            )])],
+        ];
+        for groups in refused {
+            let wire = ProtoSeriesSelector { groups };
+            assert!(SeriesSelector::try_from(&wire).is_err(), "{wire:?}");
         }
     }
 

@@ -699,8 +699,12 @@ fn abort_rpc(
 /// and the request forgotten, so late answers are dropped unread.
 fn end_rpc(host: &impl RpcHost, request: &InFlightRequest) {
     // A shard that went quiet may be one the cluster has since flagged as
-    // failed: look again before the next fan-out picks it.
-    mark_cluster_map_stale();
+    // failed: look again before the next fan-out picks it. Not when every shard has
+    // answered: the timer was then kept only for this node's own work (see
+    // [`InFlightRequest::settle`]).
+    if request.outstanding.load(Ordering::Acquire) > 0 {
+        mark_cluster_map_stale();
+    }
     send_cancels(host, request);
     request.cancel_timer(host);
     INFLIGHT_REQUESTS.pin().remove(&request.id);
@@ -739,13 +743,15 @@ fn dispatch_send_failure(host: &impl RpcHost, request_id: u64, node: &NodeInfo) 
     });
 }
 
-fn finish_inflight_request(host: &impl RpcHost, request: &InFlightRequest) {
-        // Every shard answered before the deadline: the timer is still pending.
-        request.cancel_timer(host);
-fn finish_inflight_request(ctx: &Context, request: &InFlightRequest, progress: FanoutProgress) {
+fn finish_inflight_request(
+    host: &impl RpcHost,
+    request: &InFlightRequest,
+    progress: FanoutProgress,
+) {
     if request.settle(progress) {
-        // Every shard answered and the fan-out completed before the deadline: the
-        // timer is still pending and this is one of the two places it is stopped.
+        // Every shard answered and the fan-out completed before the deadline: the timer is
+        // still pending.
+        request.cancel_timer(host);
         INFLIGHT_REQUESTS.pin().remove(&request.id);
         return;
     }
@@ -1645,10 +1651,10 @@ extern "C" fn on_probe_reply_received(
     });
 }
 
-fn with_inflight_request<F>(host: &impl RpcHost, request_id: u64, f: F)
 /// Runs `f` against an in-flight request. `f` reports where the fan-out stands if it delivered
 /// an answer that counts (see [`InFlightRequest::handle_response`]); only then is the request's
 /// outstanding count decremented.
+fn with_inflight_request<F>(host: &impl RpcHost, request_id: u64, f: F)
 where
     F: FnOnce(&InFlightRequest) -> Option<FanoutProgress>,
 {
@@ -1662,9 +1668,8 @@ where
         return;
     };
 
-        finish_inflight_request(host, request);
     if let Some(progress) = f(request) {
-        finish_inflight_request(ctx, request, progress);
+        finish_inflight_request(host, request, progress);
     }
 }
 
@@ -1814,7 +1819,7 @@ pub fn register_cluster_message_handlers(ctx: &Context) {
 /// Held by every test that drives a probe or request-lifecycle function or asserts a fan-out
 /// counter: cargo runs tests concurrently and the counters are process-global.
 #[cfg(test)]
-static FANOUT_LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static FANOUT_LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 thread_local! {
@@ -2021,7 +2026,7 @@ mod tests {
             deadline: Instant::now(),
             remote_targets: 3,
             targets: Arc::new(HashSet::from_iter([local, waiting, answered, unsent])),
-            response_handler: Box::new(|_, _| true),
+            response_handler: Box::new(|_, _| FanoutProgress::Done),
             outstanding: AtomicU64::new(3),
             timer_id: AtomicU64::new(NO_TIMER),
             wake_at: Mutex::new(Instant::now()),
@@ -2391,7 +2396,7 @@ mod tests {
             deadline: now,
             remote_targets,
             targets: Arc::new(targets.iter().copied().collect()),
-            response_handler: Box::new(|_, _| true),
+            response_handler: Box::new(|_, _| FanoutProgress::Done),
             outstanding: AtomicU64::new((remote_targets - responded.len()) as u64),
             timer_id: AtomicU64::new(NO_TIMER),
             wake_at: Mutex::new(Instant::now()),
@@ -2479,7 +2484,7 @@ mod tests {
         let mut request = test_request("cmd:card", &[target], &[]);
         request.response_handler = Box::new(move |res, node| {
             lock(&record).push((res.err().map(|e| e.kind), *node));
-            false
+            FanoutProgress::Pending
         });
         let id = register(0x7000_0003, request);
         let host = FakeHost::default();
@@ -2531,7 +2536,7 @@ mod tests {
         let mut request = test_request("cmd:card", &[target], &[]);
         request.response_handler = Box::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
-            false
+            FanoutProgress::Pending
         });
         request.timer_id.store(12, Ordering::Relaxed);
         let id = register(0x7000_0005, request);
@@ -2722,7 +2727,7 @@ mod tests {
         request.response_handler = Box::new(move |res, node| {
             let err = res.err().map(|e| (e.kind, e.to_string()));
             lock(&record).push((err, *node));
-            true
+            FanoutProgress::Done
         });
         seen
     }
@@ -3034,6 +3039,31 @@ mod tests {
             seen[0].0.as_ref().map(|(kind, _)| *kind),
             Some(ErrorKind::Timeout)
         );
+    }
+
+    /// A timer kept past the last answer, for this node's own decode or share, says nothing about
+    /// the shards: only a request still owed an answer has the cluster map looked at again.
+    #[test]
+    fn a_timeout_marks_the_map_stale_only_when_a_shard_owes_an_answer() {
+        let _g = lifecycle_lock();
+        let (a, b) = (remote(b'1'), remote(b'2'));
+        let host = FakeHost::default();
+        for (n, answered, marks) in [(0, vec![a.id], 1), (1, vec![a.id, b.id], 0)] {
+            let id = register(
+                0x7000_0210 + n,
+                test_request("cmd:card", &[a, b], &answered),
+            );
+            let before = count(&clustermap_metrics::STALE_MARKS);
+
+            request_timer_fired(&host, id);
+
+            assert!(!in_flight(id));
+            assert_eq!(
+                count(&clustermap_metrics::STALE_MARKS),
+                before + marks,
+                "{answered:?}"
+            );
+        }
     }
 
     /// A request built for the decision tests: started at `t0`, its deadline at `t0 + 5 s`, its
@@ -3575,6 +3605,8 @@ mod settle_tests {
             command: "test",
             db: 0,
             started: Instant::now(),
+            deadline: Instant::now(),
+            probing: None,
             remote_targets: targets.len(),
             targets: Arc::new(targets),
             response_handler: Box::new(move |res, _node| {
@@ -3584,10 +3616,13 @@ mod settle_tests {
                 FanoutProgress::Done
             }),
             outstanding: AtomicU64::new(1),
-            timer_id: 0,
+            timer_id: AtomicU64::new(NO_TIMER),
+            wake_at: Mutex::new(Instant::now()),
+            probes: Mutex::new(StdHashMap::new()),
             timed_out: AtomicBool::new(false),
             fanout_done: AtomicBool::new(false),
             responded: Mutex::new(HashSet::default()),
+            unsent: Mutex::new(HashSet::default()),
         }
     }
 

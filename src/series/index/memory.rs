@@ -617,7 +617,9 @@ mod tests {
     fn a_shared_key_name_is_counted_by_the_series_alone() {
         let mut series = TimeSeries::new();
         series.id = 1;
-        series.labels = MetricName::new(&[Label::new("env", "prod")]);
+        // A label no other test interns: a series is charged its share of an interned string, so
+        // another holder coming or going between the two readings below would change them.
+        series.labels = MetricName::new(&[Label::new("shared_key_name_test", "only")]);
 
         // The directory holds its own copy of the name: it is the directory's to count.
         let mut unshared = Postings::default();

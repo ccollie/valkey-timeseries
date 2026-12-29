@@ -10,20 +10,18 @@ use crate::commands::analysis_runner::panic_next_analysis_job;
 use crate::common::context::get_current_db;
 use crate::common::replies::*;
 use crate::fanout::{
-    ClusterMapRefresh, FANOUT_SHARE_DELAY_MS, MAX_FANOUT_SHARE_DELAY_MS, inflight_requests,
-    is_clustered, peer_request_count, peer_requests, refresh_cluster_map,
-};
-use crate::series::index::{key_sharing_counts, series_keys_by_selectors, series_shares_key};
-use crate::series::try_get_timeseries;
-use std::sync::atomic::Ordering;
-use valkey_module::{
-    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
-    ClusterMapRefresh, hold_request_lane, inflight_requests, is_clustered, peer_request_count,
-    peer_requests, refresh_cluster_map,
+    ClusterMapRefresh, FANOUT_SHARE_DELAY_MS, MAX_FANOUT_SHARE_DELAY_MS, hold_request_lane,
+    inflight_requests, is_clustered, peer_request_count, peer_requests, refresh_cluster_map,
 };
 use crate::promql::engine::query_workers::panic_next_evaluation;
 use crate::promql::engine::selector_batch_executor::panic_next_selector_batch;
+use crate::series::index::{key_sharing_counts, series_shares_key};
+use crate::series::try_get_timeseries;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use valkey_module::{
+    AclPermissions, Context, NextArg, ValkeyError, ValkeyResult, ValkeyString, ValkeyValue,
+};
 
 /// Lists this node's fanout RPCs that still have remote shares outstanding, oldest first: one
 /// map per request with `id` (a string: ids span the full `u64` range),
@@ -158,7 +156,7 @@ fn refresh_clustermap(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyRes
 ///
 /// The form without a key walks the whole directory on the calling thread, about 17 ns an entry
 /// (2 ms for 129k series), taking the postings lock a batch at a time: a test and inspection
-/// hook, like `QUERYINDEX`. Under concurrent writes it is a count, not a snapshot.
+/// hook. Under concurrent writes it is a count, not a snapshot.
 ///
 /// `TS._DEBUG` names no keys in its key spec, so the server checks none for it: the key form
 /// checks read access itself, before the lookup, and refuses a key the caller may not read the
@@ -199,7 +197,7 @@ fn fanout_share_delay(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyRes
         )));
     }
     FANOUT_SHARE_DELAY_MS.store(ms, Ordering::Relaxed);
-    reply_with_str(ctx, "OK");
+    reply_with_simple_string(ctx, "OK");
     Ok(())
 }
 
@@ -241,10 +239,6 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "Make every peer share this node serves sleep <ms> (at most 60000) off the GIL before running; 0 turns it off (tests slow shards)",
         ),
         (
-            "TS._DEBUG KEYSHARING [key]",
-            "Whether a series and its index entry share one key allocation (1/0), or [indexed, shared] for the selected db",
-        ),
-        (
             "TS._DEBUG OPTIMIZE_PROMQL <query> [RANGE]",
             "Show a PromQL query as the optimizer rewrites it before evaluation (RANGE: as a range query's)",
         ),
@@ -259,6 +253,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
         (
             "TS._DEBUG CLEAR_QUERY_CACHE [LOCAL|PRIMARY|CLUSTER|HASHTAG <tags>]",
             "Empty this node's parsed PromQL query cache and reply with how many entries it held, keeping the INFO counters (CLUSTER clears every node and sums the entries; PRIMARY: shard primaries; HASHTAG: the primaries of the shards owning those tags)",
+        ),
+        (
+            "TS._DEBUG KEYSHARING [key]",
+            "Whether a series and its index entry share one key allocation (1/0), or [indexed, shared] for the selected db",
         ),
         (
             "TS._DEBUG LIST_CONFIGS [VERBOSE]",

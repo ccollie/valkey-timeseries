@@ -182,7 +182,7 @@ where
     // Read here, on the main thread, where the GIL is held.
     let src = FanoutContext::new(caller_user_name(ctx)?, get_current_db(ctx));
     run_reserved_on_analysis_lane(ctx, slot, move |thread_ctx| {
-        match read_unless_gone(&src, thread_ctx.disconnected(), read) {
+        match read_unless_gone(&src, &thread_ctx.disconnected(), read) {
             Ok(value) => reply(&thread_ctx.get_reply_context(), value),
             Err(err) => {
                 thread_ctx.reply(Err(err));
