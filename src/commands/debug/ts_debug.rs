@@ -13,6 +13,7 @@ use crate::fanout::{
     is_clustered, peer_request_count, peer_requests, refresh_cluster_map,
 };
 use crate::series::index::{key_sharing_counts, series_keys_by_selectors, series_shares_key};
+use crate::series::serialization::set_panic_on_series_save;
 use crate::series::try_get_timeseries;
 use std::sync::atomic::Ordering;
 use valkey_module::{
@@ -217,6 +218,27 @@ fn fanout_share_delay(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyRes
     Ok(())
 }
 
+/// Makes every series save panic partway through (`1`), or stops doing so (`0`). A test hook for
+/// the panic handling in the type's `rdb_save` callback. Turning debug mode off ends it too,
+/// without changing the stored value.
+///
+/// TS._DEBUG PANIC_ON_SERIES_SAVE <0|1>
+fn panic_on_series_save(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
+    let on = match args.next_u64()? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(ValkeyError::Str(
+                "TSDB: PANIC_ON_SERIES_SAVE must be 0 or 1",
+            ));
+        }
+    };
+    args.done()?;
+    set_panic_on_series_save(on);
+    reply_with_str(ctx, "OK");
+    Ok(())
+}
+
 /// Displays help text for the TS._DEBUG command.
 fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
     args.done()?;
@@ -274,6 +296,10 @@ fn help_cmd(ctx: &Context, args: &mut CommandArgIterator) -> ValkeyResult<()> {
             "TS._DEBUG FAIL_NEXT_COMPACTION",
             "Make the next compaction rule application fail (tests dirty-rule recovery)",
         ),
+        (
+            "TS._DEBUG PANIC_ON_SERIES_SAVE <0|1>",
+            "Make every series save (RDB, AOF rewrite, DUMP, full sync, slot migration) panic partway through; 0 turns it off (tests that the save is reported as failed)",
+        ),
     ];
 
     reply_with_map(ctx, HELP_TEXT.len());
@@ -319,6 +345,7 @@ pub fn ts_debug_cmd(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
             reply_with_str(ctx, "OK");
             Ok(())
         },
+        "PANIC_ON_SERIES_SAVE" => panic_on_series_save(ctx, &mut itr),
         "FAIL_NEXT_COMPACTION" => {
             itr.done()?;
             crate::series::fail_next_compaction();

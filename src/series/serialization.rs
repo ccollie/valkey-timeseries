@@ -1,6 +1,7 @@
 use crate::common::rdb::*;
 use crate::common::rounding::{MAX_DECIMAL_DIGITS, MAX_SIGNIFICANT_DIGITS, RoundingStrategy};
 use crate::common::{Sample, Timestamp};
+use crate::config::is_debug_mode_enabled;
 use crate::labels::{MetricName, SeriesLabel, check_label_nul};
 use crate::series::chunks::{
     Chunk, ChunkEncoding, ChunkOps, MAX_CHUNK_SIZE, MAX_LOADED_CHUNK_BYTES, MIN_CHUNK_SIZE,
@@ -14,6 +15,7 @@ use crate::series::series_data_type::{
     is_supported_encoding_version,
 };
 use crate::series::{SampleDuplicatePolicy, SeriesLink, TimeSeries, TimeseriesId};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use valkey_module::{ValkeyError, ValkeyResult, raw};
 
@@ -64,9 +66,23 @@ impl LoadTrust {
     }
 }
 
+/// Set by `TS._DEBUG PANIC_ON_SERIES_SAVE` (debug mode only): while it is on, every series save
+/// panics with the value partly written. A switch rather than a one-shot like the other test
+/// hooks, because most saves run in a forked child, which could only disarm its own copy.
+static PANIC_ON_SERIES_SAVE: AtomicBool = AtomicBool::new(false);
+
+/// Turns [`PANIC_ON_SERIES_SAVE`] on or off.
+pub(crate) fn set_panic_on_series_save(on: bool) {
+    PANIC_ON_SERIES_SAVE.store(on, Ordering::Relaxed);
+}
+
 pub fn rdb_save_series(series: &TimeSeries, rdb: *mut raw::RedisModuleIO) {
     raw::save_unsigned(rdb, series.id);
     series.labels.to_rdb(rdb);
+
+    if PANIC_ON_SERIES_SAVE.load(Ordering::Relaxed) && is_debug_mode_enabled() {
+        panic!("TS._DEBUG PANIC_ON_SERIES_SAVE");
+    }
 
     rdb_save_duration(rdb, &series.retention);
 

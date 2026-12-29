@@ -108,7 +108,40 @@ fn _guard<F: FnOnce() -> T, T: Default>(label: &str, f: F) -> T {
 
 unsafe extern "C" fn rdb_save(rdb: *mut RedisModuleIO, value: *mut c_void) {
     let series = unsafe { &*value.cast::<TimeSeries>() };
-    _guard("rdb_save", || rdb_save_series(series, rdb));
+    let saved = guard("rdb_save", || {
+        rdb_save_series(series, rdb);
+        Ok(())
+    });
+    if saved.is_err() {
+        fail_io(rdb);
+    }
+}
+
+/// Marks `io` as failed, so the server fails the save, rewrite or sync it belongs to and keeps the
+/// last good file.
+///
+/// Containing a panic in a save callback is not enough: the callback returns nothing, and the
+/// server judges it by the IO's error flag alone. With the flag clear it closes the half-written
+/// value, reports success, and replaces a good RDB or AOF with one that does not load.
+///
+/// No module API sets the flag directly. `RM_EmitAOF` sets it, and writes nothing, when it is
+/// asked for a command that does not exist; the check is the same for an RDB IO. The server logs
+/// that as an unknown command from an "AOF method", hence the name. This is what the server does
+/// rather than what it documents, and `VALKEYMODULE_OPTIONS_SKIP_COMMAND_VALIDATION` turns the
+/// check off, so the outcome is verified: a crash loses less than a save wrongly reported good.
+fn fail_io(io: *mut RedisModuleIO) {
+    // SAFETY: `io` is the live IO the server passed to the calling callback, and the empty format
+    // takes no variadic arguments.
+    unsafe {
+        raw::RedisModule_EmitAOF.unwrap()(io, c"TS._SERIES_SAVE_FAILED".as_ptr(), c"".as_ptr());
+    }
+    if !raw::is_io_error(io) {
+        logging::log_warning(
+            "Could not mark a failed series save as failed; aborting rather than let the server \
+             report it as successful.",
+        );
+        std::process::abort();
+    }
 }
 
 // The barrier in `rdb_load` only exists when panics unwind: with `panic = "abort"` a loader bug
@@ -344,6 +377,8 @@ unsafe extern "C" fn aof_rewrite(
             ValkeyLogLevel::Warning,
             "Failed to serialize series for AOF rewrite",
         );
+        // Returning here alone would drop the key from a rewrite that then succeeds.
+        fail_io(aof);
         return;
     }
 

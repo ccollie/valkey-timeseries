@@ -79,8 +79,8 @@ where
             .with(|slot| slot.borrow_mut().take())
             .unwrap_or_else(|| payload_message(&*payload));
         log_warning(format!(
-            "{command}: panic in command handler ({details}); replying with an error \
-                 instead of aborting the server. This is a bug -- please report it."
+            "{command}: panic ({details}); failing this operation instead of aborting the \
+                 server. This is a bug -- please report it."
         ));
         Err(ValkeyError::Str(error_consts::INTERNAL_ERROR))
     })
