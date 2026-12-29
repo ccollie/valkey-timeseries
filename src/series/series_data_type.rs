@@ -90,6 +90,12 @@ fn flushed_event_handler(_ctx: &Context, flush_event: FlushSubevent) {
     IS_FLUSHING.store(FlushSubevent::Started == flush_event, Ordering::Relaxed);
 }
 
+/// Clears [`IS_FLUSHING`] without going through the flush handlers, for a flush whose handling
+/// panicked before it reached [`flushed_event_handler`].
+pub(crate) fn mark_flush_ended() {
+    IS_FLUSHING.store(false, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn is_flushing_in_process() -> bool {
     IS_FLUSHING.load(Ordering::Relaxed)

@@ -12,6 +12,7 @@ use crate::series::index::{
     get_db_index, get_timeseries_index, index_loaded_series, index_series_by_key,
     swap_timeseries_index_dbs,
 };
+use crate::series::series_data_type::mark_flush_ended;
 use crate::series::{relink_renamed_series, try_get_timeseries_mut};
 use std::os::raw::c_void;
 use std::sync::Mutex;
@@ -219,23 +220,30 @@ unsafe extern "C" fn on_flush_event(
     sub_event: u64,
     data: *mut c_void,
 ) {
-    let _ = guard("on_flush_event", || {
-        if sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_END {
-            let fi: &raw::RedisModuleFlushInfo =
-                unsafe { &*(data as *mut raw::RedisModuleFlushInfo) };
+    handle_flush_event(ctx, sub_event, || {
+        let fi: &raw::RedisModuleFlushInfo = unsafe { &*(data as *mut raw::RedisModuleFlushInfo) };
 
-            if fi.dbnum == -1 {
-                // FLUSHALL, and the implicit flush a replica performs on a full resync: every
-                // database is gone. The per-key `free`/`unlink` callbacks that would otherwise
-                // retire each series are deliberately skipped while a flush is in progress, so
-                // dropping the indexes here is the only thing that retires them — leaving this to
-                // clear the delayed-keys map alone left the whole index dangling, every id pointing
-                // at a key that no longer exists.
-                clear_all_timeseries_indexes();
-            } else {
-                clear_timeseries_index(fi.dbnum);
-            }
-        };
+        if fi.dbnum == -1 {
+            // FLUSHALL, and the implicit flush a replica performs on a full resync: every
+            // database is gone. The per-key `free`/`unlink` callbacks that would otherwise
+            // retire each series are deliberately skipped while a flush is in progress, so
+            // dropping the indexes here is the only thing that retires them — leaving this to
+            // clear the delayed-keys map alone left the whole index dangling, every id pointing
+            // at a key that no longer exists.
+            clear_all_timeseries_indexes();
+        } else {
+            clear_timeseries_index(fi.dbnum);
+        }
+    });
+}
+
+/// The body of [`on_flush_event`]. `clear_indexes` runs only when the flush ends; it is a
+/// parameter so that a test can make it panic.
+fn handle_flush_event(ctx: *mut raw::RedisModuleCtx, sub_event: u64, clear_indexes: impl FnOnce()) {
+    let outcome = guard("on_flush_event", || {
+        if sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_END {
+            clear_indexes();
+        }
 
         // After the index work, so `IS_FLUSHING` stays set across it and is cleared only once the
         // index agrees with the (now empty) keyspace.
@@ -247,6 +255,12 @@ unsafe extern "C" fn on_flush_event(
         dispatch_displaced_handlers(ctx, &FLUSH_SERVER_EVENTS_LIST, flush_sub_event);
         Ok(())
     });
+
+    // A panic above can skip the handler that clears `IS_FLUSHING`. Left set, it makes `unlink2`
+    // skip the index for every later delete, until another flush ends cleanly.
+    if outcome.is_err() && sub_event == raw::REDISMODULE_SUBEVENT_FLUSHDB_END {
+        mark_flush_ended();
+    }
 }
 
 unsafe extern "C" fn on_swap_db_event(
@@ -279,4 +293,36 @@ pub(crate) fn register_server_event_handlers(ctx: &Context) -> ValkeyResult<()> 
     register_server_event_handler(ctx, raw::REDISMODULE_EVENT_FLUSHDB, Some(on_flush_event))?;
     register_server_event_handler(ctx, raw::REDISMODULE_EVENT_SWAPDB, Some(on_swap_db_event))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::series::series_data_type::is_flushing_in_process;
+
+    /// One test for the whole sequence: `IS_FLUSHING` is process-wide, so separate tests would race.
+    #[test]
+    fn flush_end_clears_the_flushing_flag_even_when_the_index_work_panics() {
+        let ctx = std::ptr::null_mut();
+        let start = raw::REDISMODULE_SUBEVENT_FLUSHDB_START;
+        let end = raw::REDISMODULE_SUBEVENT_FLUSHDB_END;
+
+        handle_flush_event(ctx, start, || unreachable!("index work on flush start"));
+        assert!(is_flushing_in_process());
+        // Read inside, asserted outside: the barrier would swallow a failed assertion.
+        let mut set_during_index_work = false;
+        handle_flush_event(ctx, end, || {
+            set_during_index_work = is_flushing_in_process();
+        });
+        assert!(set_during_index_work, "cleared before the index work");
+        assert!(!is_flushing_in_process());
+
+        handle_flush_event(ctx, start, || unreachable!("index work on flush start"));
+        assert!(is_flushing_in_process());
+        handle_flush_event(ctx, end, || panic!("index work failed"));
+        assert!(
+            !is_flushing_in_process(),
+            "a panic at flush end left IS_FLUSHING set, so later deletes skip the index"
+        );
+    }
 }
